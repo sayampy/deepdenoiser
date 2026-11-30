@@ -403,9 +403,9 @@ export default function ProcessScreen() {
           await writeFloatPCMChunk(denoisedPcmFile, finalFrame, !firstWrite);
         }
 
-        // The flush may emit a few samples more or fewer than the source had.
-        // Force sample-exact length so the audio timeline matches the decoded
-        // source — and therefore the video — instead of starting late.
+        // Startup latency has already been removed above. Keep the stream head
+        // intact, trim any surplus from the tail, or pad a short tail with silence.
+        // This preserves the source timeline instead of shifting all audio earlier.
         await alignFloatPCMToSampleCount(denoisedPcmFile, expectedSamplesAtModelRate);
 
         void model;
