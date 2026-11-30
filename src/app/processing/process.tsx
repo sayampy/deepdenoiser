@@ -423,6 +423,7 @@ export default function ProcessScreen() {
         fs.Paths.cache,
         "denoised_pcm16_" + Date.now() + ".pcm",
       );
+      let wavResult: Awaited<ReturnType<typeof PCMtoWav>>;
       try {
         if (denoisedPcmIsFloat) {
           // Keep Float32 data only during processing, then preserve the safe,
@@ -435,7 +436,6 @@ export default function ProcessScreen() {
             console.warn("Failed to store peak-safe denoised PCM cache:", err);
           }
         }
-        var wavResult: Awaited<ReturnType<typeof PCMtoWav>>;
         wavResult = await PCMtoWav(
           pcmFileForWav,
           denoisedRate,
