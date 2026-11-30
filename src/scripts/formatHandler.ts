@@ -146,8 +146,6 @@ export async function PCMtoWav(
  * boundaries; omit it for a one-shot resample of a complete buffer.
  */
 export interface ResampleState {
-  /** Absolute input-sample position of the next output sample. */
-  position: number;
   /** Total source samples consumed across all chunks. */
   inputSamples: number;
   /** Number of output samples already produced. */
@@ -172,11 +170,8 @@ export function resample(
   }
 
   const ratio = inputRate / outputRate;
-  // The state keeps an absolute output position. Convert it to this chunk's
-  // local coordinates while retaining the global output-sample count.
   const inputOffset = state?.inputSamples ?? 0;
   const inputEnd = inputOffset + input.length;
-  const startPos = state ? state.position - inputOffset : 0;
   const firstOutput = state?.outputSamples ?? 0;
   const half = 24;
 
@@ -227,8 +222,11 @@ export function resample(
   }
 
   for (let i = 0; i < outputLength; i++) {
-    const pos = startPos + i * ratio;
-    const center = Math.round(pos);
+    // Compute phase from the global output index before translating the center
+    // into chunk-local coordinates. Subtracting a large input offset first can
+    // perturb exact half-sample phases and create periodic clicks at 44.1 kHz.
+    const pos = (firstOutput + i) * ratio;
+    const center = Math.round(pos) - inputOffset;
     const fraction = pos - Math.floor(pos);
     // Fine quantisation keeps fractions that straddle 0.5 in separate
     // buckets: the sinc argument flips from -fraction to 1-fraction there.
@@ -264,7 +262,6 @@ export function resample(
   }
 
   if (state) {
-    state.position = outputEnd * ratio;
     state.inputSamples = inputEnd;
     state.outputSamples = outputEnd;
 
@@ -370,7 +367,7 @@ export async function readPCMChunks(
   // filter at phase 0 with a zero-padded kernel (an audible click per chunk).
   const resampleState: ResampleState | undefined =
     inputRate && targetRate && inputRate !== targetRate
-      ? { position: 0, inputSamples: 0, outputSamples: 0, history: new Int16Array(0), historyIsInt16: true }
+      ? { inputSamples: 0, outputSamples: 0, history: new Int16Array(0), historyIsInt16: true }
       : undefined;
   try {
     const bytesPerChunk = chunkSize * 2;
