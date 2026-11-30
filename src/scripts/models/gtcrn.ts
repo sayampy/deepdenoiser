@@ -19,7 +19,7 @@ import { InferenceSession, Tensor } from "onnxruntime-react-native";
 
 import type { ModelDescriptor, ModelId } from "./registry";
 import type { DenoiseEngine, DenoiseOptions, StreamStep } from "./runtime";
-import { applyStrength, strengthToMix } from "./strength";
+import { mixAlignedInPlace, strengthToMix } from "./strength";
 import { preferredIntraOpThreads } from "./sessionOptions";
 
 const HOP = 256;
@@ -33,29 +33,6 @@ const INTER_CACHE_SHAPE = [2, 1, 33, 16];
 
 function product(shape: number[]): number {
   return shape.reduce((a, b) => a * b, 1);
-}
-
-/**
- * Prepend silence so index i corresponds to input sample i - delay.
- *
- * `history` supplies the real samples that precede this block (the previous
- * chunk's tail). Without it every chunk boundary would start with `delay`
- * zeros, which produced an audible level dip at partial strength — the wet is
- * delayed but the dry is not, so the mix briefly outputs near-silence.
- */
-function delaySignal(
-  signal: Float32Array,
-  delay: number,
-  history?: Float32Array,
-): Float32Array {
-  if (delay <= 0) return signal;
-  const out = new Float32Array(signal.length);
-  const fromHistory = Math.min(history?.length ?? 0, delay);
-  if (fromHistory > 0) {
-    out.set(history!.subarray(history!.length - fromHistory), delay - fromHistory);
-  }
-  if (signal.length > delay) out.set(signal.subarray(0, signal.length - delay), delay);
-  return out;
 }
 
 export class GtcrnAdapter implements DenoiseEngine {
@@ -81,6 +58,8 @@ export class GtcrnAdapter implements DenoiseEngine {
   /** Streaming buffers. */
   private readonly analysis = new Float32Array(FFT);
   private readonly overlap = new Float32Array(FFT);
+  /** Previous input hop, kept across stream calls for the delayed dry mix. */
+  private readonly lastInputHop = new Float32Array(HOP);
   private primed = false;
 
   /** Cache tensors, allocated once and copied back after every hop. */
@@ -163,6 +142,7 @@ export class GtcrnAdapter implements DenoiseEngine {
     this.interCache?.fill(0);
     this.analysis.fill(0);
     this.overlap.fill(0);
+    this.lastInputHop.fill(0);
     this.primed = false;
   }
 
@@ -177,21 +157,21 @@ export class GtcrnAdapter implements DenoiseEngine {
     if (hops === 0) return { pcm: new Float32Array(0), rest: pending };
 
     const out = new Float32Array(hops * HOP);
+    const mix = strengthToMix(options.strength ?? 100);
     for (let i = 0; i < hops; i++) {
-      await this.processHop(pending.subarray(i * HOP, (i + 1) * HOP), out, i * HOP);
+      const offset = i * HOP;
+      const hop = pending.subarray(offset, offset + HOP);
+      await this.processHop(hop, out, offset);
+
+      // processHop emits the preceding input hop. Keep that hop across calls:
+      // using this chunk's tail as "history" mixed future samples at every
+      // chunk boundary when strength was below 100%.
+      mixAlignedInPlace(out, this.lastInputHop, mix, offset, 0, HOP);
+      this.lastInputHop.set(hop);
       if (i % 32 === 0) options.onProgress?.((i + 1) / hops);
     }
     const rest = pending.slice(hops * HOP);
-
-    // The model output trails the input by one hop; line the dry signal up with
-    // it before applying the wet/dry mix. `history` is this chunk's own leading
-    // samples, which are the previous chunk's tail — using them keeps the dry
-    // continuous across chunk boundaries.
-    const dry = delaySignal(pending.subarray(0, out.length), HOP, pending);
-    return {
-      pcm: applyStrength(out, dry, strengthToMix(options.strength ?? 100)),
-      rest,
-    };
+    return { pcm: out, rest };
   }
 
   async denoiseFinal(
@@ -200,44 +180,34 @@ export class GtcrnAdapter implements DenoiseEngine {
   ): Promise<StreamStep> {
     // `rest` is the carry returned by the last denoiseStream call; the caller
     // feeds it back explicitly, so do not add the adapter's copy again.
-    const pending = new Float32Array(rest.length);
-    pending.set(rest);
-    // The overlap-add output of the last consumed stream hop is only emitted
-    // by the first hop below. Capture its input so the dry mix stays aligned.
-    // When no stream hop ran this is simply the leading alignment silence.
-    const lastHop = this.primed
-      ? this.analysis.subarray(HOP).slice()
-      : new Float32Array(HOP);
-
-    // At least one hop is needed even with no remainder: it flushes the last
-    // stream hop that the one-hop overlap-add delay withheld. The extra zero
-    // hop flushes the remainder itself.
+    const pending = rest;
+    // At least one hop flushes the last stream hop even when no remainder is
+    // left. A second hop releases the final partial input hop.
     const paddedHops = Math.max(1, Math.ceil(pending.length / HOP));
     const produced = new Float32Array((paddedHops + 1) * HOP);
+    const mix = strengthToMix(options.strength ?? 100);
     for (let i = 0; i < paddedHops; i++) {
       const from = i * HOP;
       this.zeroHop.fill(0);
       if (from < pending.length) {
         this.zeroHop.set(pending.subarray(from, Math.min(from + HOP, pending.length)));
       }
-      await this.processHop(this.zeroHop, produced, i * HOP);
+      const offset = i * HOP;
+      await this.processHop(this.zeroHop, produced, offset);
+      mixAlignedInPlace(produced, this.lastInputHop, mix, offset, 0, HOP);
+      this.lastInputHop.set(this.zeroHop);
     }
     this.zeroHop.fill(0);
-    await this.processHop(this.zeroHop, produced, paddedHops * HOP);
+    const flushOffset = paddedHops * HOP;
+    await this.processHop(this.zeroHop, produced, flushOffset);
+    mixAlignedInPlace(produced, this.lastInputHop, mix, flushOffset, 0, HOP);
 
-    // produced[0..HOP) is the withheld stream hop (or leading silence), then
-    // the remainder's samples. Callers trim alignmentDelaySamples from the
-    // combined stream exactly once, so both cases use the same layout.
-    const out = produced.subarray(0, HOP + pending.length).slice();
-    const dry = new Float32Array(out.length);
-    dry.set(lastHop.subarray(0, HOP), 0);
-    dry.set(pending.subarray(0, Math.min(pending.length, out.length - HOP)), HOP);
+    // The first hop is the delayed tail of the stream, followed by the partial
+    // remainder. Copy only the final sample-exact result.
+    const out = produced.slice(0, HOP + pending.length);
     this.resetStream();
     options.onProgress?.(1);
-    return {
-      pcm: applyStrength(out, dry, strengthToMix(options.strength ?? 100)),
-      rest: new Float32Array(0),
-    };
+    return { pcm: out, rest: new Float32Array(0) };
   }
 
   async denoise(pcm: Float32Array, options: DenoiseOptions = {}): Promise<Float32Array> {
