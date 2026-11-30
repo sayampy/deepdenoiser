@@ -2,6 +2,7 @@ import {
   decodeToPCM,
   extractAndTranscodeAudio,
   extractWavAudio,
+  getMediaDurationUs,
   mixAudioVideo,
   pcmToWav as nativePcmToWav
 } from "@/modules/AudioProcessorModule";
@@ -139,10 +140,24 @@ export async function PCMtoWav(
  * folds the whole 16-24 kHz band into the speech band, and upsampling back
  * leaves spectral images that are audible as chirping/metallic artifacts.
  */
+/**
+ * Carry for chunked resampling. Pass the same object to every `resample` call
+ * for one file so the fractional position and filter history survive chunk
+ * boundaries; omit it for a one-shot resample of a complete buffer.
+ */
+export interface ResampleState {
+  /** Fractional input position of the next output sample. */
+  position: number;
+  /** Last `half + 2` input samples, for negative kernel indices. */
+  history: Int16Array | Float32Array;
+  historyIsInt16: boolean;
+}
+
 export function resample(
   input: Int16Array | Float32Array,
   inputRate: number,
-  outputRate: number
+  outputRate: number,
+  state?: ResampleState
 ): Float32Array {
   if (inputRate === outputRate) {
     if (input instanceof Float32Array) return input;
@@ -152,13 +167,27 @@ export function resample(
   }
 
   const ratio = inputRate / outputRate;
-  const outputLength = Math.round(input.length / ratio);
+  // `state` carries the fractional position and the input tail across calls, so
+  // a file split into chunks resamples as if it were one buffer. Without it every
+  // chunk restarts at phase 0 with a zero-padded kernel, which is an audible
+  // click at each boundary (GTCRN resamples 48k -> 16k per 5 s chunk).
+  const startPos = state?.position ?? 0;
+  const outputLength = Math.round((startPos + input.length) / ratio) - Math.round(startPos / ratio);
   const output = new Float32Array(outputLength);
   const isInt16 = input instanceof Int16Array;
   // Cutoff at 90% of the destination Nyquist, expressed in input samples.
   const cutoff = Math.min(0.5, 0.45 / ratio);
   const half = 24;
   const sample = (idx: number): number => {
+    if (state) {
+      // Negative indices reach back into the previous chunk's saved tail.
+      const back = -idx;
+      if (back <= state.history.length) {
+        const v = state.history[state.history.length - back];
+        return state.historyIsInt16 ? v / 32768.0 : v;
+      }
+      return 0;
+    }
     if (idx < 0 || idx >= input.length) return 0;
     return isInt16 ? input[idx] / 32768.0 : input[idx];
   };
@@ -174,7 +203,7 @@ export function resample(
   }
 
   for (let i = 0; i < outputLength; i++) {
-    const pos = i * ratio;
+    const pos = startPos + i * ratio;
     const center = Math.round(pos);
     const fraction = pos - Math.floor(pos);
     // Fine quantisation keeps fractions that straddle 0.5 in separate
@@ -208,6 +237,16 @@ export function resample(
       if (idx >= 0 && idx < input.length) acc += sample(idx) * kernel.weights[t];
     }
     output[i] = kernel.sum !== 0 ? acc / kernel.sum : sample(center);
+  }
+
+  if (state) {
+    state.position = startPos + outputLength * ratio;
+    // Keep enough input tail for the next call's negative indices.
+    const keep = Math.min(input.length, half + 2);
+    const tail = input.subarray(input.length - keep);
+    state.history = state.historyIsInt16
+      ? new Int16Array(tail as Int16Array)
+      : new Float32Array(tail as Float32Array);
   }
 
   return output;
@@ -287,6 +326,12 @@ export async function readPCMChunks(
   }
 
   const handle = file.open();
+  // One resample state for the whole file: without it each chunk restarts the
+  // filter at phase 0 with a zero-padded kernel (an audible click per chunk).
+  const resampleState: ResampleState | undefined =
+    inputRate && targetRate && inputRate !== targetRate
+      ? { position: 0, history: new Float32Array(0), historyIsInt16: true }
+      : undefined;
   try {
     const bytesPerChunk = chunkSize * 2;
     let offset = 0;
@@ -311,7 +356,7 @@ export async function readPCMChunks(
 
       let floatChunk: Float32Array;
       if (inputRate && targetRate && inputRate !== targetRate) {
-        floatChunk = resample(pcmChunk, inputRate, targetRate);
+        floatChunk = resample(pcmChunk, inputRate, targetRate, resampleState);
       } else {
         floatChunk = new Float32Array(pcmChunk.length);
         for (let i = 0; i < pcmChunk.length; i++) {
@@ -497,6 +542,15 @@ export async function saveToDevice(
  * bytes used to surface much later as an opaque "Merge failed", and a mux that
  * silently wrote nothing produced a 0-byte MP4 that downloaded as "corrupt".
  */
+export /** Container duration in microseconds, or null when the OS cannot report it. */
+async function audioDurationUs(file: fs.File): Promise<number | null> {
+  try {
+    return await getMediaDurationUs(file.uri);
+  } catch {
+    return null;
+  }
+}
+
 export async function mergeAudioVideo(
   video: fs.File,
   audio: fs.File,
@@ -520,6 +574,22 @@ export async function mergeAudioVideo(
 
     if (!transcodedAudio.exists || (transcodedAudio.size ?? 0) === 0) {
       throw new Error("Audio could not be encoded for the video container.");
+    }
+
+    // A short transcode is the classic "only the first seconds are denoised"
+    // failure: Litr resolves onCompleted without asserting it wrote the whole
+    // input, and the mux happily caps audio at the video duration. Compare
+    // encoded duration against the WAV we fed in and fail loudly instead.
+    const wavDurationUs = await audioDurationUs(audio);
+    const encodedDurationUs = await audioDurationUs(transcodedAudio);
+    if (
+      wavDurationUs !== null &&
+      encodedDurationUs !== null &&
+      encodedDurationUs + 250_000 < wavDurationUs
+    ) {
+      throw new Error(
+        `Audio encode was truncated (${(encodedDurationUs / 1_000_000).toFixed(1)}s of ${(wavDurationUs / 1_000_000).toFixed(1)}s). The video was not saved — retry, or export audio only.`,
+      );
     }
 
     const outputFile = new fs.File(fs.Paths.cache, `denoised_${Date.now()}.mp4`);

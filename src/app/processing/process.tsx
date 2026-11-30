@@ -75,7 +75,7 @@ import { useStyles } from "@/src/hooks/useStyles";
 
 // Outputs cached by older builds can carry model-alignment padding that the
 // new mux cannot see, so both cache layers are re-namespaced once.
-const AV_SYNC_CACHE_TAG = ":avsync1";
+const AV_SYNC_CACHE_TAG = ":avsync2";
 
 export default function ProcessScreen() {
   const insets = useSafeAreaInsets();

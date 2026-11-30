@@ -20,6 +20,7 @@ import { InferenceSession, Tensor } from "onnxruntime-react-native";
 import type { ModelDescriptor, ModelId } from "./registry";
 import type { DenoiseEngine, DenoiseOptions, StreamStep } from "./runtime";
 import { applyStrength, strengthToMix } from "./strength";
+import { preferredIntraOpThreads } from "./sessionOptions";
 
 const HOP = 256;
 const FFT = 512;
@@ -34,10 +35,25 @@ function product(shape: number[]): number {
   return shape.reduce((a, b) => a * b, 1);
 }
 
-/** Prepend silence so index i corresponds to input sample i - delay. */
-function delaySignal(signal: Float32Array, delay: number): Float32Array {
+/**
+ * Prepend silence so index i corresponds to input sample i - delay.
+ *
+ * `history` supplies the real samples that precede this block (the previous
+ * chunk's tail). Without it every chunk boundary would start with `delay`
+ * zeros, which produced an audible level dip at partial strength — the wet is
+ * delayed but the dry is not, so the mix briefly outputs near-silence.
+ */
+function delaySignal(
+  signal: Float32Array,
+  delay: number,
+  history?: Float32Array,
+): Float32Array {
   if (delay <= 0) return signal;
   const out = new Float32Array(signal.length);
+  const fromHistory = Math.min(history?.length ?? 0, delay);
+  if (fromHistory > 0) {
+    out.set(history!.subarray(history!.length - fromHistory), delay - fromHistory);
+  }
   if (signal.length > delay) out.set(signal.subarray(0, signal.length - delay), delay);
   return out;
 }
@@ -108,14 +124,13 @@ export class GtcrnAdapter implements DenoiseEngine {
       executionProviders: ["xnnpack", "cpu"],
       graphOptimizationLevel: "all",
       interOpNumThreads: 1,
-      // GTCRN is a tiny graph (~300 nodes: 14 GRU, 18 ScatterND and ~200
-      // Transpose/Slice/Reshape/Gather/Unsqueeze/Concat) of which XNNPACK can
-      // accelerate only the handful of Conv/MatMul nodes. The rest runs on the
-      // CPU EP, so extra intra-op threads buy nothing and add per-hop barrier
-      // cost on 62.5 calls/second. Host measurements: 0.487 ms/hop at 1 thread
-      // vs 0.509 ms at 4 and 0.745 ms at 8. Phones are even more sensitive to
-      // that scheduling overhead, so keep this model strictly single-threaded.
-      intraOpNumThreads: 1,
+      // GTCRN's graph is ~300 nodes of which XNNPACK accelerates only the
+      // Conv/MatMul handful, so the rest is CPU-EP dispatch. Host measurements
+      // showed 1 thread winning (0.487 ms/hop vs 0.509 at 4), but desktop cores
+      // are far stronger than a phone's little cluster; scale with the device so
+      // an 8-core phone spreads per-hop dispatch across its big cores instead of
+      // serialising ~300 nodes on one.
+      intraOpNumThreads: preferredIntraOpThreads(),
     };
     try {
       this.session = await InferenceSession.create(path, options);
@@ -169,8 +184,10 @@ export class GtcrnAdapter implements DenoiseEngine {
     const rest = pending.slice(hops * HOP);
 
     // The model output trails the input by one hop; line the dry signal up with
-    // it before applying the wet/dry mix.
-    const dry = delaySignal(pending.subarray(0, out.length), HOP);
+    // it before applying the wet/dry mix. `history` is this chunk's own leading
+    // samples, which are the previous chunk's tail — using them keeps the dry
+    // continuous across chunk boundaries.
+    const dry = delaySignal(pending.subarray(0, out.length), HOP, pending);
     return {
       pcm: applyStrength(out, dry, strengthToMix(options.strength ?? 100)),
       rest,

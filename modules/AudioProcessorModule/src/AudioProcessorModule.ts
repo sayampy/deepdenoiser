@@ -44,6 +44,8 @@ declare class AudioProcessorModule extends NativeModule<AudioProcessorModuleEven
     mimeType: string | null,
   ): Promise<string>;
   getFileSize(path: string): Promise<number>;
+  /** Container duration in microseconds, or null when unknown. */
+  getMediaDurationUs(path: string): Promise<number | null>;
   sha256File(path: string): Promise<string>;
   installApk(path: string): Promise<boolean>;
   startBackgroundProcessing(): Promise<boolean>;

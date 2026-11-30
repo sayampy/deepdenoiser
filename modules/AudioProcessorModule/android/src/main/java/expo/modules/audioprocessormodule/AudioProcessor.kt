@@ -646,6 +646,28 @@ class MediaProcessor(private val context: Context) {
                 outputPath
             }
 
+    /** Container duration in microseconds, or null when unknown. */
+    suspend fun getMediaDurationUs(path: String): Long? =
+            withContext(Dispatchers.IO) {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    setDataSource(retriever, path)
+                    val us =
+                            retriever.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_DURATION
+                            )?.toLongOrNull()
+                    if (us != null && us > 0) us else null
+                } catch (e: Exception) {
+                    null
+                } finally {
+                    try {
+                        retriever.release()
+                    } catch (e: Exception) {
+                        // Ignore
+                    }
+                }
+            }
+
     // (2) Audio Decoding to Raw PCM
     // Bypasses Litr. Drops down to MediaCodec to get raw byte buffers.
     suspend fun decodeToPCM(inputPath: String, outputPath: String): Map<String, Any> =
@@ -748,14 +770,20 @@ class MediaProcessor(private val context: Context) {
                         when {
                             outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                                 if (isEOS) {
-                                    var tryAgainCount = 0
-                                    while (tryAgainCount < 5) {
+                                    // Drain the codec fully: it can hold a tail of
+                                    // buffered frames after EOS. Bailing out after a
+                                    // single successful drain (or one TRY_AGAIN)
+                                    // shortened the PCM, which truncated everything
+                                    // downstream — including muxed video audio.
+                                    var consecutiveIdle = 0
+                                    while (consecutiveIdle < 3) {
                                         val drainIndex = codec.dequeueOutputBuffer(info, 20000L)
                                         if (drainIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                                            tryAgainCount++
+                                            consecutiveIdle++
                                             continue
                                         }
                                         if (drainIndex >= 0) {
+                                            consecutiveIdle = 0
                                             val drainBuffer = codec.getOutputBuffer(drainIndex)
                                                 ?: throw Exception("Output buffer null for index $drainIndex")
                                             drainBuffer.position(info.offset)
@@ -766,6 +794,7 @@ class MediaProcessor(private val context: Context) {
                                                 writeMonoChunk(drainBuffer, info, outputStream!!)
                                             }
                                             codec.releaseOutputBuffer(drainIndex, false)
+                                            continue
                                         }
                                         break
                                     }
