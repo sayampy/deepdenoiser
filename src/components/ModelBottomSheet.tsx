@@ -40,6 +40,19 @@ export interface ModelBottomSheetProps {
   requiredSampleRate?: number;
 }
 
+const SPEED_LABELS: Record<ModelDescriptor["cost"], string> = {
+  fastest: "Fastest",
+  fast: "Fast",
+  balanced: "Balanced",
+  slow: "Slow",
+  slowest: "Slowest",
+};
+
+const CAPABILITY_LABELS: Record<ModelDescriptor["purpose"], string> = {
+  speech: "Speech-focused",
+  general: "General-purpose",
+};
+
 type RowState =
   | { kind: "checking" }
   | { kind: "installed"; bytes: number }
@@ -320,8 +333,17 @@ export default function ModelBottomSheet({
 
                     <View style={styles.badgePill}>
                       <Feather name="zap" size={12} color={COLORS.subtext} />
+                      <Text style={styles.badgeText}>{SPEED_LABELS[model.cost]}</Text>
+                    </View>
+
+                    <View style={styles.badgePill}>
+                      <Feather
+                        name={model.purpose === "speech" ? "mic" : "sliders"}
+                        size={12}
+                        color={COLORS.subtext}
+                      />
                       <Text style={styles.badgeText}>
-                        {model.cost === "fast" ? "Fastest" : "Deep SE"}
+                        {CAPABILITY_LABELS[model.purpose]}
                       </Text>
                     </View>
 
@@ -423,7 +445,10 @@ export default function ModelBottomSheet({
                 <Text style={styles.importBtnText}>Import model file (.ort / .onnx)</Text>
               </TouchableOpacity>
               <Text style={styles.privacyNote}>
-                All models run 100% locally on your device CPU. No audio is ever uploaded.
+                Speed tiers are relative estimates. Actual performance depends on your device.
+              </Text>
+              <Text style={styles.privacyNote}>
+                All models run locally on your device. No audio is uploaded.
               </Text>
             </View>
           </ScrollView>
