@@ -114,6 +114,9 @@ export default function ModelBottomSheet({
   };
 
   const handleStartDownload = async (id: ModelId) => {
+    // Only one model download may run at a time. A single abort ref cannot
+    // safely manage concurrent downloads.
+    if (downloadAbortRef.current) return;
     const controller = new AbortController();
     downloadAbortRef.current = controller;
     setRows((prev) => ({ ...prev, [id]: { kind: "downloading", fraction: 0 } }));
@@ -197,6 +200,10 @@ export default function ModelBottomSheet({
       await refreshState();
     }
   };
+
+  const anyDownloadActive = Object.values(rows).some(
+    (row) => row?.kind === "downloading",
+  );
 
   return (
     <Modal
@@ -389,6 +396,7 @@ export default function ModelBottomSheet({
                       <TouchableOpacity
                         style={styles.downloadBtn}
                         onPress={() => handleStartDownload(id)}
+                        disabled={anyDownloadActive}
                       >
                         <Feather name="download-cloud" size={16} color={COLORS.background} />
                         <Text style={styles.downloadBtnText}>
