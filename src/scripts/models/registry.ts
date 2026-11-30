@@ -18,6 +18,7 @@
 export type ModelId = "deepfilternet3" | "gtcrn" | "dpdfnet2" | "dpdfnet4" | "dpdfnet8";
 
 export type ModelFamily = "deepfilternet" | "gtcrn" | "dpdfnet";
+export type ModelCost = "fastest" | "fast" | "balanced" | "slow" | "slowest";
 
 /** How the adapter must feed audio to the session. */
 export interface StreamingContract {
@@ -71,8 +72,8 @@ export interface ModelDescriptor {
   bundled: boolean;
   streaming: StreamingContract;
   spectrum: SpectrumContract | null;
-  /** Rough CPU cost class, shown in the picker as a speed label. */
-  cost: "fast" | "slowest";
+  /** Expected relative CPU cost, used for the model picker's speed label. */
+  cost: ModelCost;
   /** What the model is intended for, shown in the picker as a purpose label. */
   purpose: "speech" | "general";
   /** Notes surfaced in the model detail sheet. */
@@ -83,7 +84,7 @@ export const MODELS: Record<ModelId, ModelDescriptor> = {
   deepfilternet3: {
     id: "deepfilternet3",
     name: "DeepFilterNet3",
-    description: "48 kHz speech denoiser. Bundled with the app and works offline.",
+    description: "High-quality 48 kHz speech enhancement with wider audio bandwidth.",
     family: "deepfilternet",
     sampleRate: 48000,
     version: "1",
@@ -99,15 +100,18 @@ export const MODELS: Record<ModelId, ModelDescriptor> = {
       alignmentDelaySamples: 512 * 3,
     },
     spectrum: null,
-    cost: "slowest",
+    cost: "balanced",
     purpose: "speech",
-    notes: ["Bundled with the app, so no download is needed."],
+    notes: [
+      "Higher-bandwidth 48 kHz processing preserves more high-frequency detail.",
+      "Heavier CPU use than the lightweight models. Bundled with the app.",
+    ],
   },
   gtcrn: {
     id: "gtcrn",
     name: "GTCRN",
     description:
-      "Tiny 16 kHz denoiser. ~0.5 MB, runs far faster than real time on CPU.",
+      "Very lightweight general noise suppression. Best speed for low-end devices.",
     family: "gtcrn",
     sampleRate: 16000,
     version: "1",
@@ -135,18 +139,18 @@ export const MODELS: Record<ModelId, ModelDescriptor> = {
       compression: 1,
       centered: false,
     },
-    cost: "fast",
+    cost: "fastest",
     purpose: "general",
     notes: [
-      "About 0.5 MB and 48k parameters — the fastest model here.",
-      "Resamples to 16 kHz, so highs are lost compared with the 48 kHz models.",
-      "Ideal for live recording and low-end devices.",
+      "Smallest model and lowest compute cost. Fastest option for live recording.",
+      "General-purpose noise suppression rather than a speech-specialist model.",
+      "16 kHz processing limits the output bandwidth to 8 kHz.",
     ],
   },
   dpdfnet2: {
     id: "dpdfnet2",
     name: "DPDFNet-2",
-    description: "16 kHz full-band speech enhancement with 2 DPRNN blocks.",
+    description: "Fast speech-focused enhancement with balanced quality and 2 DPRNN blocks.",
     family: "dpdfnet",
     sampleRate: 16000,
     version: "1",
@@ -170,18 +174,18 @@ export const MODELS: Record<ModelId, ModelDescriptor> = {
       compression: 1,
       centered: false,
     },
-    cost: "slowest",
+    cost: "fast",
     purpose: "speech",
     notes: [
-      "Balanced DPDFNet variant with 2 DPRNN blocks.",
-      "Runs at 16 kHz and uses a streaming recurrent state.",
-      "The 16 kHz model rate limits output bandwidth to 8 kHz.",
+      "Fastest DPDFNet variant, with 2 DPRNN blocks and a focus on speech.",
+      "Lower compute than DPDFNet-4 and DPDFNet-8.",
+      "16 kHz processing limits the output bandwidth to 8 kHz.",
     ],
   },
   dpdfnet4: {
     id: "dpdfnet4",
     name: "DPDFNet-4",
-    description: "16 kHz full-band speech enhancement with 4 DPRNN blocks.",
+    description: "Higher-capacity speech enhancement with 4 DPRNN blocks. Slower than DPDFNet-2.",
     family: "dpdfnet",
     sampleRate: 16000,
     version: "1",
@@ -204,12 +208,12 @@ export const MODELS: Record<ModelId, ModelDescriptor> = {
       compression: 1,
       centered: false,
     },
-    cost: "slowest",
+    cost: "slow",
     purpose: "speech",
     notes: [
-      "Higher-capacity DPDFNet variant with 4 DPRNN blocks.",
-      "Runs at 16 kHz and uses a streaming recurrent state.",
-      "The 16 kHz model rate limits output bandwidth to 8 kHz.",
+      "Uses about 1.75× the model MACs of DPDFNet-2.",
+      "Higher speech-enhancement capacity, with a clear speed trade-off.",
+      "16 kHz processing limits the output bandwidth to 8 kHz.",
     ],
   },
   dpdfnet8: {
@@ -241,9 +245,9 @@ export const MODELS: Record<ModelId, ModelDescriptor> = {
     cost: "slowest",
     purpose: "speech",
     notes: [
-      "Highest-capacity DPDFNet variant with 8 DPRNN blocks.",
-      "Runs at 16 kHz and uses a streaming recurrent state.",
-      "The 16 kHz model rate limits output bandwidth to 8 kHz.",
+      "Highest-capacity 16 kHz DPDFNet variant, with 8 DPRNN blocks.",
+      "Uses about 3.2× the model MACs of DPDFNet-2. Expect the slowest inference.",
+      "16 kHz processing limits the output bandwidth to 8 kHz.",
     ],
   },
 };
