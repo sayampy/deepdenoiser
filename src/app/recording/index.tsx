@@ -167,6 +167,55 @@ function trimAlignmentPadding(
   };
 }
 
+interface FloatChunkQueue {
+  chunks: Float32Array[];
+  headOffset: number;
+  length: number;
+}
+
+function createFloatChunkQueue(): FloatChunkQueue {
+  return { chunks: [], headOffset: 0, length: 0 };
+}
+
+function enqueueFloatChunk(queue: FloatChunkQueue, chunk: Float32Array): void {
+  if (chunk.length === 0) return;
+  queue.chunks.push(chunk);
+  queue.length += chunk.length;
+}
+
+/** Write queued samples without concatenating or shifting buffers. */
+async function writeQueuedSamples(
+  file: fs.File,
+  queue: FloatChunkQueue,
+  count: number,
+): Promise<number> {
+  let remaining = Math.min(Math.max(0, count), queue.length);
+  const total = remaining;
+  while (remaining > 0) {
+    const head = queue.chunks[0];
+    if (!head) {
+      queue.length = 0;
+      queue.headOffset = 0;
+      break;
+    }
+    const available = head.length - queue.headOffset;
+    const take = Math.min(available, remaining);
+    await writePCMChunk(
+      file,
+      head.subarray(queue.headOffset, queue.headOffset + take),
+      true,
+    );
+    queue.headOffset += take;
+    queue.length -= take;
+    remaining -= take;
+    if (queue.headOffset === head.length) {
+      queue.chunks.shift();
+      queue.headOffset = 0;
+    }
+  }
+  return total - remaining;
+}
+
 export default function RecordingScreen() {
   const router = useRouter();
   const {
@@ -249,7 +298,7 @@ export default function RecordingScreen() {
   const engineRef = useRef<RecordingEngine | null>(null);
   const audioBufferRef = useRef<Float32Array>(new Float32Array(0));
   /** Denoised samples produced but not yet written (chunked models lag input). */
-  const outputQueueRef = useRef<Float32Array>(new Float32Array(0));
+  const outputQueueRef = useRef<FloatChunkQueue>(createFloatChunkQueue());
   /** Running sample counts for the original and denoised staged PCM files. */
   const inputSamplesWrittenRef = useRef(0);
   const denSamplesWrittenRef = useRef(0);
@@ -293,10 +342,8 @@ export default function RecordingScreen() {
     const queued = outputQueueRef.current;
     const owed = inputSamplesWritten - denSamplesWrittenRef.current;
     if (queued.length === 0 || owed <= 0) return;
-    const count = Math.min(queued.length, owed);
-    await writePCMChunk(file, queued.subarray(0, count), true);
-    denSamplesWrittenRef.current += count;
-    outputQueueRef.current = queued.subarray(count).slice();
+    const written = await writeQueuedSamples(file, queued, owed);
+    denSamplesWrittenRef.current += written;
   };
 
   useEffect(() => {
@@ -581,11 +628,7 @@ export default function RecordingScreen() {
               // original file has grown. This absorbs the small startup lag of
               // overlapping chunk models without drifting the two files.
               if (output.length > 0) {
-                const queued = outputQueueRef.current;
-                const merged = new Float32Array(queued.length + output.length);
-                merged.set(queued);
-                merged.set(output, queued.length);
-                outputQueueRef.current = merged;
+                enqueueFloatChunk(outputQueueRef.current, output);
               }
               await flushDenoisedOutput(denFile, inputSamplesWrittenRef.current);
 
@@ -665,7 +708,7 @@ export default function RecordingScreen() {
       wasPassthroughRef.current = false;
       inputSamplesWrittenRef.current = 0;
       denSamplesWrittenRef.current = 0;
-      outputQueueRef.current = new Float32Array(0);
+      outputQueueRef.current = createFloatChunkQueue();
 
       // Reset denoiser states for new recording
       const engine = engineRef.current;
@@ -767,11 +810,7 @@ export default function RecordingScreen() {
             engineRate === SAMPLE_RATE
               ? pcm
               : resample(pcm, engineRate, SAMPLE_RATE);
-          const queued = outputQueueRef.current;
-          const merged = new Float32Array(queued.length + finalPcm.length);
-          merged.set(queued);
-          merged.set(finalPcm, queued.length);
-          outputQueueRef.current = merged;
+          enqueueFloatChunk(outputQueueRef.current, finalPcm);
           audioBufferRef.current = new Float32Array(0);
         }
         // Flush everything the chunked model produced, then pad any residual
@@ -779,9 +818,13 @@ export default function RecordingScreen() {
         await flushDenoisedOutput(denPcm, inputSamplesWrittenRef.current);
         const pendingOutput = outputQueueRef.current;
         if (pendingOutput.length > 0) {
-          await writePCMChunk(denPcm, pendingOutput, true);
-          denSamplesWrittenRef.current += pendingOutput.length;
-          outputQueueRef.current = new Float32Array(0);
+          const written = await writeQueuedSamples(
+            denPcm,
+            pendingOutput,
+            pendingOutput.length,
+          );
+          denSamplesWrittenRef.current += written;
+          outputQueueRef.current = createFloatChunkQueue();
         }
         const shortBy = inputSamplesWrittenRef.current - denSamplesWrittenRef.current;
         if (shortBy > 0) {
