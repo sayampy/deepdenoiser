@@ -69,6 +69,8 @@ export class GtcrnAdapter implements DenoiseEngine {
   private convTensor!: Tensor;
   private traTensor!: Tensor;
   private interTensor!: Tensor;
+  /** Stable feed map; the tensors' backing buffers are updated in place. */
+  private feeds!: Record<string, Tensor>;
   /** Input tensor reused every hop (ORT-RN copies its buffer into native memory). */
   private mixTensor!: Tensor;
   /** Zero-filled hop used to flush the final overlap-add tail. */
@@ -132,6 +134,12 @@ export class GtcrnAdapter implements DenoiseEngine {
     this.traTensor = new Tensor("float32", this.traCache, TRA_CACHE_SHAPE);
     this.interTensor = new Tensor("float32", this.interCache, INTER_CACHE_SHAPE);
     this.mixTensor = new Tensor("float32", this.spec, [1, BINS, 1, 2]);
+    this.feeds = {
+      mix: this.mixTensor,
+      conv_cache: this.convTensor,
+      tra_cache: this.traTensor,
+      inter_cache: this.interTensor,
+    };
     this.resetStream();
   }
 
@@ -247,12 +255,7 @@ export class GtcrnAdapter implements DenoiseEngine {
       this.spec[k * 2 + 1] = this.fftIm[k];
     }
 
-    const results = await this.session.run({
-      mix: this.mixTensor,
-      conv_cache: this.convTensor,
-      tra_cache: this.traTensor,
-      inter_cache: this.interTensor,
-    });
+    const results = await this.session.run(this.feeds);
 
     // Copy the returned caches into the pre-allocated input buffers: no new
     // Tensor objects per hop, so a long file does not churn the JS heap.
