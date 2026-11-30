@@ -53,7 +53,22 @@ export async function getInstallState(id: ModelId): Promise<InstallState> {
   try {
     const file = modelFile(model);
     if (file.exists) {
-      return { status: "installed", path: file.uri, bytes: file.size ?? 0 };
+      const bytes = file.size ?? 0;
+      if (bytes > 0 && (model.bytes <= 0 || bytes === model.bytes)) {
+        return { status: "installed", path: file.uri, bytes };
+      }
+
+      // A truncated or stale managed file must not be presented as installed.
+      // Bundled models can fall back to their APK asset; downloaded models can
+      // be fetched again into a fresh temporary file.
+      console.warn(
+        `Ignoring invalid managed model ${id}: ${bytes} bytes, expected ${model.bytes}.`,
+      );
+      try {
+        file.delete();
+      } catch (error) {
+        console.warn(`Could not remove invalid managed model ${id}:`, error);
+      }
     }
   } catch (error) {
     console.warn(`Could not inspect managed storage for ${id}:`, error);
