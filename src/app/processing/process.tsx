@@ -76,7 +76,7 @@ import { useStyles } from "@/src/hooks/useStyles";
 
 // Outputs cached by older builds can carry model-alignment padding that the
 // new mux cannot see, so both cache layers are re-namespaced once.
-const AV_SYNC_CACHE_TAG = ":avsync3-f32-offset";
+const AV_SYNC_CACHE_TAG = ":avsync4-safe16-offset";
 
 export default function ProcessScreen() {
   const insets = useSafeAreaInsets();
@@ -289,6 +289,7 @@ export default function ProcessScreen() {
           normalize,
         }) + AV_SYNC_CACHE_TAG;
       let denoisedPcmFile: fs.File;
+      let denoisedPcmIsFloat = false;
       // Rate of the denoised PCM. Equals the model's native rate, which is not
       // always 48 kHz (the 16 kHz model would otherwise be written as a 3x
       // fast WAV).
@@ -298,6 +299,7 @@ export default function ProcessScreen() {
         denoisedPcmFile = cachedDenoise;
         setProgressText("Reusing denoised audio...");
       } else {
+        denoisedPcmIsFloat = true;
         setProgressText("Optimizing AI model...");
         const engine = await getEngine(selectedModelId);
         const model = getModel(selectedModelId);
@@ -410,28 +412,32 @@ export default function ProcessScreen() {
 
         void model;
 
-        try {
-          await storeDenoisedPCM(denoiseKey, denoisedPcmFile);
-        } catch (err) {
-          console.warn("Failed to store denoised PCM cache:", err);
-        }
       }
 
       setEta(null);
       setProgressText("Finalizing media...");
 
       const originalBase = filename.split(".").slice(0, -1).join(".");
+      let pcmFileForWav = denoisedPcmFile;
       const pcm16File = new fs.File(
         fs.Paths.cache,
         "denoised_pcm16_" + Date.now() + ".pcm",
       );
-      let wavResult: Awaited<ReturnType<typeof PCMtoWav>>;
       try {
-        // Keep Float32 data through inference, then apply one constant gain
-        // only if required to preserve all peaks within the PCM output range.
-        await convertFloatPCMToInt16PCM(denoisedPcmFile, pcm16File, -2.0);
+        if (denoisedPcmIsFloat) {
+          // Keep Float32 data only during processing, then preserve the safe,
+          // globally peak-adjusted 16-bit result in the reusable denoise cache.
+          await convertFloatPCMToInt16PCM(denoisedPcmFile, pcm16File, -2.0);
+          pcmFileForWav = pcm16File;
+          try {
+            await storeDenoisedPCM(denoiseKey, pcm16File);
+          } catch (err) {
+            console.warn("Failed to store peak-safe denoised PCM cache:", err);
+          }
+        }
+        var wavResult: Awaited<ReturnType<typeof PCMtoWav>>;
         wavResult = await PCMtoWav(
-          pcm16File,
+          pcmFileForWav,
           denoisedRate,
           effectiveSilenceTrim,
         );
