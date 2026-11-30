@@ -450,19 +450,6 @@ export async function writePCMChunk(
 }
 
 /**
- * Force a raw 16-bit mono PCM file to an exact sample count.
- *
- * A streaming denoiser's final flush can emit a few samples more or fewer than
- * the source contained. Those surplus samples are the model's alignment
- * padding at the HEAD of the stream, so they must be dropped — otherwise the
- * audible content is shifted later than the source (and than the video track).
- * If the engine came up short, silence is appended so the timeline still ends
- * exactly where the source did.
- *
- * Copy through a staging file in bounded chunks: the PCM can be hundreds of
- * megabytes, and rewriting the same file in place cannot shrink it.
- */
-/**
  * Align a raw PCM staging file to an exact sample count without moving its head.
  * Model startup latency has already been removed by the engine, so any surplus
  * belongs at the tail. A short stream is padded at the tail with silence.
