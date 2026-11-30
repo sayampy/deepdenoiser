@@ -6,13 +6,11 @@
  * then the graph consumes { spec, state_in } and returns
  * { spec_e, state_out }. The recurrent state must be carried frame-to-frame.
  *
- * This front end follows sherpa-onnx's OnlineSpeechDenoiserStftImpl:
- * 160-sample hop -> 320-sample analysis window -> DFT -> DPDFNet
- * -> inverse DFT -> Vorbis-window overlap-add.
- *
- * The first overlap-add hop is withheld. We emit it as leading zeros so the
- * engine preserves the input/output length contract used by file and video
- * processing. The caller trims the 160-sample alignment delay once.
+ * The causal front end matches the official DPDFNet StreamEnhancer:
+ * wait for a complete 320-sample window, then advance by 160 samples per
+ * inference. Its first 160 output samples are delayed by one hop; the adapter
+ * emits that alignment slot as silence so file and video pipelines can trim
+ * the delay exactly once.
  */
 
 import { InferenceSession, Tensor } from "onnxruntime-react-native";
@@ -20,7 +18,6 @@ import { InferenceSession, Tensor } from "onnxruntime-react-native";
 import type { ModelDescriptor, ModelId } from "./registry";
 import type { DenoiseEngine, DenoiseOptions, StreamStep } from "./runtime";
 import { mixAlignedInPlace, strengthToMix } from "./strength";
-import { preferredIntraOpThreads } from "./sessionOptions";
 
 const FFT = 320;
 const HOP = 160;
@@ -154,8 +151,11 @@ export class DpdfnetAdapter implements DenoiseEngine {
     const options: InferenceSession.SessionOptions = {
       executionProviders: ["xnnpack", "cpu"],
       graphOptimizationLevel: "all",
+      // XNNPACK owns its own worker pool. Keeping ORT's pool at one thread
+      // avoids pool contention on Android, especially for frame-by-frame
+      // recurrent inference. This is the recommended XNNPACK configuration.
       interOpNumThreads: 1,
-      intraOpNumThreads: preferredIntraOpThreads(),
+      intraOpNumThreads: 1,
     };
 
     try {
@@ -374,6 +374,15 @@ export class DpdfnetAdapter implements DenoiseEngine {
 
     this.analysis.copyWithin(0, HOP);
     this.analysis.set(hop, FFT - HOP);
+
+    // Match the upstream causal frontend: the first ONNX frame must contain
+    // 320 real samples, not 160 samples preceded by artificial silence. The
+    // empty output slot is the one-hop alignment delay trimmed by callers.
+    if (!this.primed) {
+      this.primed = true;
+      return;
+    }
+
     for (let i = 0; i < FFT; i++) {
       this.fftInput[i] = this.analysis[i] * this.window[i];
     }
@@ -403,13 +412,6 @@ export class DpdfnetAdapter implements DenoiseEngine {
     this.overlapAdd.fill(0, FFT - HOP);
     for (let i = 0; i < FFT; i++) {
       this.overlapAdd[i] += this.ifftOutput[i] * this.window[i];
-    }
-
-    if (!this.primed) {
-      // The first overlap-add hop is not settled yet. Keep the matching output
-      // slot at zero; the next hop will release this hop's enhanced samples.
-      this.primed = true;
-      return;
     }
 
     dest.set(this.overlapAdd.subarray(0, HOP), offset);
