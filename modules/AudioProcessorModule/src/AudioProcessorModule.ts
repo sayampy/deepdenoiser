@@ -16,7 +16,7 @@ declare class AudioProcessorModule extends NativeModule<AudioProcessorModuleEven
   decodeToPCM(
     inputUri: string,
     outputUri: string,
-  ): Promise<{ path: string; sampleRate: number }>;
+  ): Promise<{ path: string; sampleRate: number; audioOffsetUs: number }>;
   pcmToWav(
     pcmUri: string,
     wavUri: string,
