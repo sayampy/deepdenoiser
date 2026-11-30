@@ -87,12 +87,23 @@ export class DpdfnetAdapter implements DenoiseEngine {
   private readonly zeroHop = new Float32Array(HOP);
   private readonly lastInputHop = new Float32Array(HOP);
 
-  // Precomputed DFT tables. DPDFNet's FFT size is 320 (not a power of two),
-  // so use the same direct DFT as sherpa-onnx rather than a radix-2 FFT.
-  private readonly cosForward = new Float64Array(BINS * FFT);
-  private readonly sinForward = new Float64Array(BINS * FFT);
-  private readonly cosInverse = new Float64Array(BINS * FFT);
-  private readonly sinInverse = new Float64Array(BINS * FFT);
+  // 320 = 5 * 64. Use a mixed-radix FFT instead of the previous O(N²)
+  // direct DFT. The transform scratch is reused for every 10 ms hop.
+  private readonly transformInputReal = new Float64Array(FFT);
+  private readonly transformInputImag = new Float64Array(FFT);
+  private readonly transformOutputReal = new Float64Array(FFT);
+  private readonly transformOutputImag = new Float64Array(FFT);
+  private readonly transformStageReal = new Float64Array(FFT);
+  private readonly transformStageImag = new Float64Array(FFT);
+  private readonly radixReal = new Float64Array(64);
+  private readonly radixImag = new Float64Array(64);
+  private readonly radixBitReverse = new Uint8Array(64);
+  private readonly radixCos = new Float64Array(32);
+  private readonly radixSin = new Float64Array(32);
+  private readonly twiddleCos = new Float64Array(FFT);
+  private readonly twiddleSin = new Float64Array(FFT);
+  private readonly fiveCos = new Float64Array(25);
+  private readonly fiveSin = new Float64Array(25);
 
   private primed = false;
   private hasLastInputHop = false;
@@ -107,16 +118,32 @@ export class DpdfnetAdapter implements DenoiseEngine {
     }
 
     const tau = 2 * Math.PI;
-    for (let k = 0; k < BINS; k++) {
-      for (let n = 0; n < FFT; n++) {
-        const angle = (tau * k * n) / FFT;
-        const index = k * FFT + n;
-        const cosine = Math.cos(angle);
-        const sine = Math.sin(angle);
-        this.cosForward[index] = cosine;
-        this.sinForward[index] = sine;
-        this.cosInverse[index] = cosine;
-        this.sinInverse[index] = sine;
+    let bits = 0;
+    while (1 << bits < 64) bits++;
+    for (let i = 0; i < 64; i++) {
+      let reversed = 0;
+      for (let bit = 0; bit < bits; bit++) {
+        reversed = (reversed << 1) | ((i >> bit) & 1);
+      }
+      this.radixBitReverse[i] = reversed;
+    }
+    for (let k = 0; k < 32; k++) {
+      const angle = (tau * k) / 64;
+      this.radixCos[k] = Math.cos(angle);
+      this.radixSin[k] = Math.sin(angle);
+    }
+    for (let n2 = 0; n2 < 5; n2++) {
+      for (let k1 = 0; k1 < 64; k1++) {
+        const angle = (tau * n2 * k1) / FFT;
+        const index = n2 * 64 + k1;
+        this.twiddleCos[index] = Math.cos(angle);
+        this.twiddleSin[index] = Math.sin(angle);
+      }
+      for (let k2 = 0; k2 < 5; k2++) {
+        const angle = (tau * n2 * k2) / 5;
+        const index = n2 * 5 + k2;
+        this.fiveCos[index] = Math.cos(angle);
+        this.fiveSin[index] = Math.sin(angle);
       }
     }
   }
@@ -396,34 +423,179 @@ export class DpdfnetAdapter implements DenoiseEngine {
   }
 
   private forwardDft(input: Float32Array, output: Float32Array): void {
+    this.transformInputReal.set(input);
+    this.transformInputImag.fill(0);
+    this.transform320(false);
     for (let k = 0; k < BINS; k++) {
-      let real = 0;
-      let imag = 0;
-      const tableOffset = k * FFT;
-      for (let n = 0; n < FFT; n++) {
-        const value = input[n];
-        real += value * this.cosForward[tableOffset + n];
-        imag -= value * this.sinForward[tableOffset + n];
-      }
-      output[k * 2] = real;
-      output[k * 2 + 1] = imag;
+      output[k * 2] = this.transformOutputReal[k];
+      output[k * 2 + 1] = this.transformOutputImag[k];
     }
   }
 
   private inverseDft(input: Float32Array, output: Float32Array): void {
-    for (let n = 0; n < FFT; n++) {
-      let sum = input[0];
-      sum += input[(BINS - 1) * 2] * ((n & 1) === 0 ? 1 : -1);
-      for (let k = 1; k < BINS - 1; k++) {
-        const tableIndex = k * FFT + n;
-        const real = input[k * 2];
-        const imag = input[k * 2 + 1];
-        sum +=
-          2 *
-          (real * this.cosInverse[tableIndex] -
-            imag * this.sinInverse[tableIndex]);
+    this.transformInputReal.fill(0);
+    this.transformInputImag.fill(0);
+    for (let k = 0; k < BINS; k++) {
+      const real = input[k * 2];
+      const imag = input[k * 2 + 1];
+      this.transformInputReal[k] = real;
+      this.transformInputImag[k] = imag;
+      if (k > 0 && k < BINS - 1) {
+        const mirrored = FFT - k;
+        this.transformInputReal[mirrored] = real;
+        this.transformInputImag[mirrored] = -imag;
       }
-      output[n] = sum / FFT;
+    }
+    this.transform320(true);
+    for (let n = 0; n < FFT; n++) {
+      output[n] = this.transformOutputReal[n];
+    }
+  }
+
+  /**
+   * Mixed-radix 320-point complex FFT. Forward factorization is 64 followed by
+   * 5; inverse applies the reverse order. Each call uses only preallocated
+   * typed arrays and O(N log N) work.
+   */
+  private transform320(inverse: boolean): void {
+    const stageReal = this.transformStageReal;
+    const stageImag = this.transformStageImag;
+
+    if (!inverse) {
+      // Five independent 64-point FFTs over x[n2 + 5*n1].
+      for (let n2 = 0; n2 < 5; n2++) {
+        for (let n1 = 0; n1 < 64; n1++) {
+          const source = n2 + 5 * n1;
+          this.radixReal[n1] = this.transformInputReal[source];
+          this.radixImag[n1] = this.transformInputImag[source];
+        }
+        this.transform64(false);
+        const row = n2 * 64;
+        for (let k1 = 0; k1 < 64; k1++) {
+          stageReal[row + k1] = this.radixReal[k1];
+          stageImag[row + k1] = this.radixImag[k1];
+        }
+      }
+
+      // Apply the 320-point twiddle, then the five-point DFT.
+      for (let k1 = 0; k1 < 64; k1++) {
+        for (let n2 = 0; n2 < 5; n2++) {
+          const index = n2 * 64 + k1;
+          const real = stageReal[index];
+          const imag = stageImag[index];
+          const cosine = this.twiddleCos[index];
+          const sine = this.twiddleSin[index];
+          // Multiply by exp(-i * angle).
+          this.radixReal[n2] = real * cosine + imag * sine;
+          this.radixImag[n2] = imag * cosine - real * sine;
+        }
+
+        for (let k2 = 0; k2 < 5; k2++) {
+          let real = 0;
+          let imag = 0;
+          for (let n2 = 0; n2 < 5; n2++) {
+            const table = n2 * 5 + k2;
+            const cosine = this.fiveCos[table];
+            const sine = this.fiveSin[table];
+            const sampleReal = this.radixReal[n2];
+            const sampleImag = this.radixImag[n2];
+            real += sampleReal * cosine + sampleImag * sine;
+            imag += sampleImag * cosine - sampleReal * sine;
+          }
+          const destination = k1 + 64 * k2;
+          this.transformOutputReal[destination] = real;
+          this.transformOutputImag[destination] = imag;
+        }
+      }
+      return;
+    }
+
+    // Inverse: five-point inverse along k2, inverse twiddle, then 64-point
+    // inverse along k1. The 1/5 and 1/64 scaling gives the standard 1/320.
+    for (let k1 = 0; k1 < 64; k1++) {
+      for (let n2 = 0; n2 < 5; n2++) {
+        let real = 0;
+        let imag = 0;
+        for (let k2 = 0; k2 < 5; k2++) {
+          const source = k1 + 64 * k2;
+          const table = n2 * 5 + k2;
+          const cosine = this.fiveCos[table];
+          const sine = this.fiveSin[table];
+          const sampleReal = this.transformInputReal[source];
+          const sampleImag = this.transformInputImag[source];
+          // Multiply by exp(+i * angle).
+          real += sampleReal * cosine - sampleImag * sine;
+          imag += sampleReal * sine + sampleImag * cosine;
+        }
+        real /= 5;
+        imag /= 5;
+
+        const index = n2 * 64 + k1;
+        const cosine = this.twiddleCos[index];
+        const sine = this.twiddleSin[index];
+        // Multiply by exp(+i * twiddle angle).
+        stageReal[index] = real * cosine - imag * sine;
+        stageImag[index] = real * sine + imag * cosine;
+      }
+    }
+
+    for (let n2 = 0; n2 < 5; n2++) {
+      const row = n2 * 64;
+      for (let k1 = 0; k1 < 64; k1++) {
+        this.radixReal[k1] = stageReal[row + k1];
+        this.radixImag[k1] = stageImag[row + k1];
+      }
+      this.transform64(true);
+      for (let n1 = 0; n1 < 64; n1++) {
+        const destination = n2 + 5 * n1;
+        this.transformOutputReal[destination] = this.radixReal[n1];
+        this.transformOutputImag[destination] = this.radixImag[n1];
+      }
+    }
+  }
+
+  /** In-place radix-2 64-point complex FFT over the reusable work arrays. */
+  private transform64(inverse: boolean): void {
+    const real = this.radixReal;
+    const imag = this.radixImag;
+    for (let i = 0; i < 64; i++) {
+      const j = this.radixBitReverse[i];
+      if (i < j) {
+        let value = real[i];
+        real[i] = real[j];
+        real[j] = value;
+        value = imag[i];
+        imag[i] = imag[j];
+        imag[j] = value;
+      }
+    }
+
+    const sign = inverse ? 1 : -1;
+    for (let length = 2; length <= 64; length <<= 1) {
+      const half = length >> 1;
+      const tableStep = 64 / length;
+      for (let start = 0; start < 64; start += length) {
+        for (let k = 0; k < half; k++) {
+          const table = k * tableStep;
+          const cosine = this.radixCos[table];
+          const sine = this.radixSin[table] * sign;
+          const a = start + k;
+          const b = a + half;
+          const productReal = real[b] * cosine - imag[b] * sine;
+          const productImag = real[b] * sine + imag[b] * cosine;
+          real[b] = real[a] - productReal;
+          imag[b] = imag[a] - productImag;
+          real[a] += productReal;
+          imag[a] += productImag;
+        }
+      }
+    }
+
+    if (inverse) {
+      for (let i = 0; i < 64; i++) {
+        real[i] /= 64;
+        imag[i] /= 64;
+      }
     }
   }
 }
