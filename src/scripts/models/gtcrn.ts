@@ -20,7 +20,6 @@ import { InferenceSession, Tensor } from "onnxruntime-react-native";
 import type { ModelDescriptor, ModelId } from "./registry";
 import type { DenoiseEngine, DenoiseOptions, StreamStep } from "./runtime";
 import { mixAlignedInPlace, strengthToMix } from "./strength";
-import { preferredIntraOpThreads } from "./sessionOptions";
 
 const HOP = 256;
 const FFT = 512;
@@ -105,13 +104,11 @@ export class GtcrnAdapter implements DenoiseEngine {
       executionProviders: ["xnnpack", "cpu"],
       graphOptimizationLevel: "all",
       interOpNumThreads: 1,
-      // GTCRN's graph is ~300 nodes of which XNNPACK accelerates only the
-      // Conv/MatMul handful, so the rest is CPU-EP dispatch. Host measurements
-      // showed 1 thread winning (0.487 ms/hop vs 0.509 at 4), but desktop cores
-      // are far stronger than a phone's little cluster; scale with the device so
-      // an 8-core phone spreads per-hop dispatch across its big cores instead of
-      // serialising ~300 nodes on one.
-      intraOpNumThreads: preferredIntraOpThreads(),
+      // GTCRN is tiny and has many small recurrent operations. Parallel
+      // dispatch costs more than it saves, so keep it single-threaded even on
+      // larger devices. The heavier DF3/DPDFNet sessions use device-scaled
+      // thread counts.
+      intraOpNumThreads: 1,
     };
     try {
       this.session = await InferenceSession.create(path, options);
