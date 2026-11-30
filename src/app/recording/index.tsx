@@ -238,7 +238,9 @@ export default function RecordingScreen() {
   const { isDark } = useTheme();
   const styles = useStyles(makeStyles);
 
-  const [denoiserReady, setDenoiserReady] = useState(false);
+  const [modelPreferenceLoaded, setModelPreferenceLoaded] = useState(false);
+  const [readyModelId, setReadyModelId] = useState<ModelId | null>(null);
+  const denoiserReady = readyModelId === selectedModelId;
 
   // We use refs for files to ensure the callback has immediate access to them
   // without waiting for a re-render or being trapped in a stale closure.
@@ -428,58 +430,56 @@ export default function RecordingScreen() {
     }
   }, [isPaused, durationMs]);
 
-  // Reload the engine whenever the user picks a different model, so the next
-  // recording uses it without needing a screen remount.
+  // Wait for the saved model preference before loading any model. Loading
+  // the default model first and then the saved model briefly held two native
+  // ONNX sessions at once on startup.
   useEffect(() => {
-    if (isRecording || isFinalizing) return;
+    if (!modelPreferenceLoaded || isRecording || isFinalizing) return;
     let cancelled = false;
     void (async () => {
       try {
         const engine = await getEngine(selectedModelId);
         if (cancelled) return;
         engineRef.current = engine;
-        setDenoiserReady(true);
+        setReadyModelId(selectedModelId);
       } catch (err) {
         if (cancelled) return;
-        setDenoiserReady(false);
+        setReadyModelId(null);
         console.error("Failed to load selected model:", err);
+        setError(err instanceof Error ? err : new Error(String(err)));
+        setIsErrorModalVisible(true);
       }
     })();
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- engine reload only follows the selection
-  }, [selectedModelId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- follow saved selection and preference readiness
+  }, [selectedModelId, modelPreferenceLoaded]);
 
   useEffect(() => {
-    const initEngine = async () => {
+    let cancelled = false;
+    void (async () => {
       try {
         const settings = await getSettings();
+        if (cancelled) return;
         const stored = settings.selectedModel;
         // Fall back to the bundled model only when the stored id is unknown.
-        // Non-48 kHz models are supported: the stream is resampled around the
-        // engine and back to the recorder rate before it is written.
         const modelId: ModelId =
           stored in MODELS ? (stored as ModelId) : DEFAULT_MODEL_ID;
         setSelectedModelId(modelId);
-        const engine = await getEngine(modelId);
-        engineRef.current = engine;
-        setDenoiserReady(true);
       } catch (err) {
-        console.error("Failed to init denoiser:", err);
-        setError(err instanceof Error ? err : new Error(String(err)));
-        setIsErrorModalVisible(true);
+        // A settings read failure should not block the bundled default model.
+        console.warn("Could not read the saved model selection:", err);
+      } finally {
+        if (!cancelled) setModelPreferenceLoaded(true);
       }
-    };
-    initEngine();
+    })();
 
     return () => {
+      cancelled = true;
       // Stop any in-flight recording when leaving the screen. Nothing is
       // released here: the engine is cached process-wide so the next screen
-      // reuses the loaded session, and each new recording resets the stream
-      // state itself. isStoppingRef must be set so late stream events are
-      // dropped instead of appending to the processing queue after the screen
-      // is gone.
+      // reuses the loaded session, and each new recording resets stream state.
       isStoppingRef.current = true;
       if (isRecordingRef.current) {
         stopAudioRecording()
@@ -489,7 +489,7 @@ export default function RecordingScreen() {
           );
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only: stop on unmount
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only: restore settings and stop on unmount
   }, []);
 
   useEffect(() => {
