@@ -449,6 +449,13 @@ export default function ProcessScreen() {
             console.warn("Failed to delete temporary 16-bit PCM:", err);
           }
         }
+        if (denoisedPcmIsFloat && denoisedPcmFile.exists) {
+          try {
+            denoisedPcmFile.delete();
+          } catch (err) {
+            console.warn("Failed to delete temporary Float32 PCM:", err);
+          }
+        }
       }
       let outputFile: fs.File;
       if (isFileTypeVideo) {
