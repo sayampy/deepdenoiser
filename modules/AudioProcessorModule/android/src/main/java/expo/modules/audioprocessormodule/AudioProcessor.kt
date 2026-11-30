@@ -673,6 +673,7 @@ class MediaProcessor(private val context: Context) {
                 var outputStream: OutputStream? = null
                 var isCodecStarted = false
                 var sampleRate = 48000
+                var audioOffsetUs = 0L
 
                 try {
                     extractor = MediaExtractor()
@@ -718,12 +719,7 @@ class MediaProcessor(private val context: Context) {
                     }
 
                     extractor.selectTrack(audioTrackIndex)
-                    val audioStartUs = extractor.sampleTime
-                    if (audioStartUs == -1L) {
-                        throw Exception("Could not read the first audio timestamp in $inputPath")
-                    }
-                    val audioOffsetUs =
-                            if (videoTrackIndex >= 0) audioStartUs - videoStartUs else 0L
+                    var decodedAudioStartUs: Long? = null
 
                     val mime = format.getString(MediaFormat.KEY_MIME)
                             ?: throw Exception("MIME type missing for audio track in $inputPath")
@@ -810,6 +806,9 @@ class MediaProcessor(private val context: Context) {
                                                 ?: throw Exception("Output buffer null for index $drainIndex")
                                             drainBuffer.position(info.offset)
                                             drainBuffer.limit(info.offset + info.size)
+                                            if (info.size > 0 && decodedAudioStartUs == null) {
+                                                decodedAudioStartUs = info.presentationTimeUs
+                                            }
                                             if (channels > 1 && info.size > 0) {
                                                 writeDownmixedMono(drainBuffer, info, channels, outputStream!!)
                                             } else if (info.size > 0) {
@@ -837,6 +836,9 @@ class MediaProcessor(private val context: Context) {
                                 val outBuffer = codec.getOutputBuffer(outIndex)
                                     ?: throw Exception("Output buffer null for index $outIndex")
 
+                                if (info.size > 0 && decodedAudioStartUs == null) {
+                                    decodedAudioStartUs = info.presentationTimeUs
+                                }
                                 if (channels > 1 && info.size > 0) {
                                     writeDownmixedMono(outBuffer, info, channels, outputStream!!)
                                 } else if (info.size > 0) {
@@ -849,6 +851,10 @@ class MediaProcessor(private val context: Context) {
                             }
                         }
                     }
+                    val decodedStartUs = decodedAudioStartUs
+                            ?: throw Exception("Decoder produced no audio samples for $inputPath")
+                    audioOffsetUs =
+                            if (videoTrackIndex >= 0) decodedStartUs - videoStartUs else 0L
                 } finally {
                     if (isCodecStarted) {
                         try {
