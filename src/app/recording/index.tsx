@@ -240,7 +240,6 @@ export default function RecordingScreen() {
 
   const [modelPreferenceLoaded, setModelPreferenceLoaded] = useState(false);
   const [readyModelId, setReadyModelId] = useState<ModelId | null>(null);
-  const denoiserReady = readyModelId === selectedModelId;
 
   // We use refs for files to ensure the callback has immediate access to them
   // without waiting for a re-render or being trapped in a stale closure.
@@ -263,6 +262,7 @@ export default function RecordingScreen() {
   const [silenceTrim, setSilenceTrim] =
     useState<SilenceTrimSettings>(DEFAULT_SILENCE_TRIM);
   const [selectedModelId, setSelectedModelId] = useState<ModelId>(DEFAULT_MODEL_ID);
+  const denoiserReady = readyModelId === selectedModelId;
   const [micPickerVisible, setMicPickerVisible] = useState(false);
   /**
    * Authoritative source for the picker UI. The library's getCurrentDevice()
