@@ -350,7 +350,7 @@ export function buildDenoiseKey(
   return [
     // v3: invalidates denoised PCM written before the streaming frame-offset
     // fix; v2 added the model id and strength to the key.
-    "dn-v4-f32",
+    "dn-v4-safe16",
     buildInputIdentity(input),
     settings.modelId,
     settings.strength,
@@ -439,7 +439,7 @@ export async function storeDenoisedPCM(key: string, file: fs.File): Promise<void
 
   const target = new fs.File(
     intermediatesDir(),
-    `${sanitizeFileName(key.slice(0, 16))}_den.f32`,
+    `${sanitizeFileName(key.slice(0, 16))}_den.pcm`,
   );
   if (target.exists) target.delete();
   await file.copy(target, { overwrite: true });
