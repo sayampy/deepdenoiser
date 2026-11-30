@@ -467,6 +467,7 @@ const TEMP_CACHE_PATTERNS: RegExp[] = [
   /^orig_\d+\.pcm$/,
   /^den_\d+\.pcm$/,
   /^den_\d+\.f32$/,
+  /^den16_\d+\.pcm$/,
   /^stage_dn_\d+_[a-z0-9]+\.f32$/,
   /^denoised_pcm16_\d+\.pcm$/,
   /^denoised_\d+\.pcm$/,
