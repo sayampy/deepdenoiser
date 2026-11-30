@@ -563,7 +563,7 @@ export default function RecordingScreen() {
             // Combine with previous leftovers. The engine consumes whole model
             // chunks of its own size and hands the unconsumed tail back as
             // `rest`, so no frame arithmetic is needed here.
-            const combined = new Float32Array(
+            let combined = new Float32Array(
               audioBufferRef.current.length + float32Data.length,
             );
             combined.set(audioBufferRef.current);
@@ -586,10 +586,29 @@ export default function RecordingScreen() {
                 // state corresponds to audio seconds behind the current chunk.
                 // Reset it so denoising resumes from a clean state instead of
                 // a stale one.
+                let streamInput = audioBufferRef.current;
                 if (wasPassthroughRef.current) {
                   resetStreamIfSupported(engine);
+
+                  // A reset model has startup latency again. Re-prime it just
+                  // like a fresh recording, while preserving the unconsumed
+                  // source samples carried across the passthrough interval.
+                  const prefixModel =
+                    engine.alignmentPrefixSamples ?? engine.alignmentDelaySamples;
+                  const prefixSamples = Math.round(
+                    (prefixModel * SAMPLE_RATE) / engine.sampleRate,
+                  );
+                  if (prefixSamples > 0) {
+                    const reprime = new Float32Array(prefixSamples + combined.length);
+                    reprime.set(combined, prefixSamples);
+                    combined = reprime;
+                    streamInput = reprime.subarray(
+                      0,
+                      prefixSamples + audioBufferRef.current.length,
+                    );
+                  }
+                  outputPaddingRemainingRef.current = engine.alignmentDelaySamples;
                 }
-                const streamInput = audioBufferRef.current;
                 const engineRate = engine.sampleRate;
                 // The recorder always captures at 48 kHz. Models at other rates
                 // (e.g. GTCRN 16K) are fed resampled audio and their
