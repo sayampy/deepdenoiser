@@ -146,9 +146,13 @@ export async function PCMtoWav(
  * boundaries; omit it for a one-shot resample of a complete buffer.
  */
 export interface ResampleState {
-  /** Fractional input position of the next output sample. */
+  /** Absolute input-sample position of the next output sample. */
   position: number;
-  /** Last `half + 2` input samples, for negative kernel indices. */
+  /** Total source samples consumed across all chunks. */
+  inputSamples: number;
+  /** Number of output samples already produced. */
+  outputSamples: number;
+  /** Last `2 * half + 2` input samples, including FIR look-ahead carry. */
   history: Int16Array | Float32Array;
   historyIsInt16: boolean;
 }
@@ -157,7 +161,8 @@ export function resample(
   input: Int16Array | Float32Array,
   inputRate: number,
   outputRate: number,
-  state?: ResampleState
+  state?: ResampleState,
+  flush = false,
 ): Float32Array {
   if (inputRate === outputRate) {
     if (input instanceof Float32Array) return input;
@@ -167,28 +172,47 @@ export function resample(
   }
 
   const ratio = inputRate / outputRate;
-  // `state` carries the fractional position and the input tail across calls, so
-  // a file split into chunks resamples as if it were one buffer. Without it every
-  // chunk restarts at phase 0 with a zero-padded kernel, which is an audible
-  // click at each boundary (GTCRN resamples 48k -> 16k per 5 s chunk).
-  const startPos = state?.position ?? 0;
-  const outputLength = Math.round((startPos + input.length) / ratio) - Math.round(startPos / ratio);
+  // The state keeps an absolute output position. Convert it to this chunk's
+  // local coordinates while retaining the global output-sample count.
+  const inputOffset = state?.inputSamples ?? 0;
+  const inputEnd = inputOffset + input.length;
+  const startPos = state ? state.position - inputOffset : 0;
+  const firstOutput = state?.outputSamples ?? 0;
+  const half = 24;
+
+  // Do not emit samples whose symmetric FIR window reaches beyond the current
+  // chunk. The next chunk supplies that look-ahead. At EOF, flush the remaining
+  // samples with zero-padding, matching a one-shot resample of the same input.
+  const outputEnd = state
+    ? flush
+      ? Math.round(inputEnd / ratio)
+      : Math.max(
+          firstOutput,
+          Math.ceil((inputEnd - half - 0.5) / ratio),
+        )
+    : Math.round(input.length / ratio);
+  const outputLength = Math.max(0, outputEnd - firstOutput);
   const output = new Float32Array(outputLength);
   const isInt16 = input instanceof Int16Array;
+
   // Cutoff at 90% of the destination Nyquist, expressed in input samples.
   const cutoff = Math.min(0.5, 0.45 / ratio);
-  const half = 24;
+  const history = state?.history;
   const sample = (idx: number): number => {
-    if (state) {
-      // Negative indices reach back into the previous chunk's saved tail.
-      const back = -idx;
-      if (back <= state.history.length) {
-        const v = state.history[state.history.length - back];
-        return state.historyIsInt16 ? v / 32768.0 : v;
+    if (idx < 0) {
+      // Negative indices belong to the previous chunk. Positive indices must
+      // always read from the current input; the old stateful path accidentally
+      // routed both sides through history and returned NaN for normal samples.
+      if (state && history) {
+        const back = -idx;
+        if (back <= history.length) {
+          const value = history[history.length - back];
+          return state.historyIsInt16 ? value / 32768.0 : value;
+        }
       }
       return 0;
     }
-    if (idx < 0 || idx >= input.length) return 0;
+    if (idx >= input.length) return 0;
     return isInt16 ? input[idx] / 32768.0 : input[idx];
   };
 
@@ -234,24 +258,40 @@ export function resample(
     let acc = 0;
     for (let t = 0; t < kernel.offsets.length; t++) {
       const idx = center + kernel.offsets[t];
-      if (idx >= 0 && idx < input.length) acc += sample(idx) * kernel.weights[t];
+      acc += sample(idx) * kernel.weights[t];
     }
     output[i] = kernel.sum !== 0 ? acc / kernel.sum : sample(center);
   }
 
   if (state) {
-    state.position = startPos + outputLength * ratio;
-    // Keep enough input tail for the next call's negative indices.
-    const keep = Math.min(input.length, half + 2);
-    const tail = input.subarray(input.length - keep);
-    state.history = state.historyIsInt16
-      ? new Int16Array(tail as Int16Array)
-      : new Float32Array(tail as Float32Array);
+    state.position = outputEnd * ratio;
+    state.inputSamples = inputEnd;
+    state.outputSamples = outputEnd;
+
+    // Keep enough history for the next chunk's first delayed output samples:
+    // those windows can reach almost 2 * half samples behind the new boundary.
+    if (input.length > 0) {
+      const keep = half * 2 + 2;
+      const fromInput = Math.min(input.length, keep);
+      const fromHistory = Math.min(
+        history?.length ?? 0,
+        keep - fromInput,
+      );
+      const nextHistory = state.historyIsInt16
+        ? new Int16Array(fromHistory + fromInput)
+        : new Float32Array(fromHistory + fromInput);
+      if (fromHistory > 0 && history) {
+        nextHistory.set(history.subarray(history.length - fromHistory), 0);
+      }
+      if (fromInput > 0) {
+        nextHistory.set(input.subarray(input.length - fromInput), fromHistory);
+      }
+      state.history = nextHistory;
+    }
   }
 
   return output;
 }
-
 export async function PCMtoArray(
   file: fs.File,
   inputRate?: number,
@@ -330,7 +370,7 @@ export async function readPCMChunks(
   // filter at phase 0 with a zero-padded kernel (an audible click per chunk).
   const resampleState: ResampleState | undefined =
     inputRate && targetRate && inputRate !== targetRate
-      ? { position: 0, history: new Float32Array(0), historyIsInt16: true }
+      ? { position: 0, inputSamples: 0, outputSamples: 0, history: new Int16Array(0), historyIsInt16: true }
       : undefined;
   try {
     const bytesPerChunk = chunkSize * 2;
@@ -366,6 +406,19 @@ export async function readPCMChunks(
 
       await onChunk(floatChunk, inputSamples);
       offset += bytes.byteLength;
+    }
+
+    // Emit the FIR look-ahead held back at chunk boundaries. This keeps the
+    // concatenated output sample-exact and avoids zero-padding every 5 seconds.
+    if (resampleState && inputRate && targetRate && inputRate !== targetRate) {
+      const tail = resample(
+        new Int16Array(0),
+        inputRate,
+        targetRate,
+        resampleState,
+        true,
+      );
+      if (tail.length > 0) await onChunk(tail, 0);
     }
   } finally {
     try {
