@@ -14,6 +14,7 @@
 
 import { DeepFilterNet } from "../Denoiser";
 import { GtcrnAdapter } from "./gtcrn";
+import { DpdfnetAdapter } from "./dpdfnet";
 import { MODELS, type ModelDescriptor, type ModelId } from "./registry";
 import { getInstallState, migrateBundledModel } from "./storage";
 import { applyStrength, strengthToMix } from "./strength";
@@ -145,6 +146,11 @@ export function getEngine(id: ModelId): Promise<DenoiseEngine> {
     }
     if (model.family === "gtcrn") {
       const adapter = new GtcrnAdapter(model);
+      await adapter.load(modelPath);
+      return adapter;
+    }
+    if (model.family === "dpdfnet") {
+      const adapter = new DpdfnetAdapter(model);
       await adapter.load(modelPath);
       return adapter;
     }
