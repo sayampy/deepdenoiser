@@ -166,6 +166,9 @@ export default function ModelBottomSheet({
 
   const handleImportFile = async () => {
     try {
+      if (downloadAbortRef.current) {
+        throw new Error("Cancel the active download before importing another model.");
+      }
       const picked = await DocumentPicker.getDocumentAsync({
         type: "*/*",
         copyToCacheDirectory: true,
@@ -411,7 +414,11 @@ export default function ModelBottomSheet({
 
             {/* Dev / Advanced Import Action */}
             <View style={styles.bottomImportSection}>
-              <TouchableOpacity style={styles.importBtn} onPress={handleImportFile}>
+              <TouchableOpacity
+                style={styles.importBtn}
+                onPress={handleImportFile}
+                disabled={anyDownloadActive}
+              >
                 <Feather name="folder-plus" size={16} color={COLORS.subtext} />
                 <Text style={styles.importBtnText}>Import model file (.ort / .onnx)</Text>
               </TouchableOpacity>
