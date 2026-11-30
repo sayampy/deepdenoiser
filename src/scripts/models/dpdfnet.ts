@@ -171,13 +171,15 @@ export class DpdfnetAdapter implements DenoiseEngine {
 
     const specInputIndex = inputNames.indexOf("spec");
     const specShape = metadata[specInputIndex]?.shape;
+    const expectedSpecShape = [1, 1, BINS, 2];
     if (
-      specShape &&
-      specShape.length === 4 &&
-      specShape.every((dimension, index) => {
-        const expected = [1, 1, BINS, 2][index];
-        return typeof dimension !== "number" || dimension === expected;
-      }) === false
+      !specShape ||
+      specShape.length !== expectedSpecShape.length ||
+      specShape.some(
+        (dimension, index) =>
+          typeof dimension === "number" &&
+          dimension !== expectedSpecShape[index],
+      )
     ) {
       await this.release();
       throw new Error(
