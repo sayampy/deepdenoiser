@@ -3,7 +3,7 @@
  *
  * One entry point for "denoise this PCM buffer with the selected model",
  * regardless of whether the underlying network is DeepFilterNet's recurrent
- * frame model or GTCRN's streaming STFT model.
+ * frame model, GTCRN's cached STFT model, or DPDFNet's recurrent STFT model.
  *
  * Sessions are cached per model id because each `InferenceSession` holds
  * native resources; creating one per run leaked sessions until the app ran
