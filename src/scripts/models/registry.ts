@@ -219,7 +219,7 @@ export const MODELS: Record<ModelId, ModelDescriptor> = {
   dpdfnet8: {
     id: "dpdfnet8",
     name: "DPDFNet-8",
-    description: "16 kHz full-band speech enhancement with 8 DPRNN blocks.",
+    description: "Highest-capacity 16 kHz speech enhancement with 8 DPRNN blocks. Slowest option.",
     family: "dpdfnet",
     sampleRate: 16000,
     version: "1",
