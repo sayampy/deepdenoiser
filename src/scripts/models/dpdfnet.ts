@@ -151,9 +151,13 @@ export class DpdfnetAdapter implements DenoiseEngine {
     const options: InferenceSession.SessionOptions = {
       executionProviders: ["xnnpack", "cpu"],
       graphOptimizationLevel: "all",
+      executionMode: "sequential",
+      // Every recurrent inference uses the same tensor shapes. Keep ORT's
+      // CPU arena and memory-pattern planner enabled to reuse native buffers.
+      enableCpuMemArena: true,
+      enableMemPattern: true,
       // XNNPACK owns its own worker pool. Keeping ORT's pool at one thread
-      // avoids pool contention on Android, especially for frame-by-frame
-      // recurrent inference. This is the recommended XNNPACK configuration.
+      // avoids pool contention on Android during frame-by-frame inference.
       interOpNumThreads: 1,
       intraOpNumThreads: 1,
     };
