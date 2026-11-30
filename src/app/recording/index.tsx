@@ -9,7 +9,13 @@ import SilenceTrimSettingsBlock from "@/src/components/silenceTrimSettings";
 import * as theme from "@/src/constants/theme";
 import { useTheme } from "@/src/context/ThemeContext";
 import { trackAppEvent } from "@/src/scripts/analytics";
-import { PCMtoWav, resample, writePCMChunk } from "@/src/scripts/formatHandler";
+import {
+  convertFloatPCMToInt16PCM,
+  PCMtoWav,
+  resample,
+  writeFloatPCMChunk,
+  writePCMChunk,
+} from "@/src/scripts/formatHandler";
 import { DEFAULT_MODEL_ID, type ModelId, MODELS } from "@/src/scripts/models/registry";
 import { getEngine, type StreamStep } from "@/src/scripts/models/runtime";
 import ModelSelector from "@/src/components/ModelSelector";
@@ -200,7 +206,7 @@ async function writeQueuedSamples(
     }
     const available = head.length - queue.headOffset;
     const take = Math.min(available, remaining);
-    await writePCMChunk(
+    await writeFloatPCMChunk(
       file,
       head.subarray(queue.headOffset, queue.headOffset + take),
       true,
@@ -712,7 +718,7 @@ export default function RecordingScreen() {
       // Initialize files
       const timestamp = Date.now();
       const origPcm = new fs.File(fs.Paths.cache, `orig_${timestamp}.pcm`);
-      const denPcm = new fs.File(fs.Paths.cache, `den_${timestamp}.pcm`);
+      const denPcm = new fs.File(fs.Paths.cache, `den_${timestamp}.f32`);
 
       await origPcm.create();
       await denPcm.create();
@@ -847,7 +853,7 @@ export default function RecordingScreen() {
         }
         const shortBy = inputSamplesWrittenRef.current - denSamplesWrittenRef.current;
         if (shortBy > 0) {
-          await writePCMChunk(denPcm, new Float32Array(shortBy), true);
+          await writeFloatPCMChunk(denPcm, new Float32Array(shortBy), true);
           denSamplesWrittenRef.current += shortBy;
         }
 
@@ -872,13 +878,12 @@ export default function RecordingScreen() {
           }
         }
 
-        // Both staged files are 16-bit mono PCM (2 bytes per sample — see
-        // writePCMChunk), so their byte counts are directly comparable. A
-        // divergence means some chunks reached only one file; wrapping those
-        // as WAVs would silently produce drifting original/denoised audio.
+        // Original PCM is 16-bit (2 bytes/sample); denoised staging is Float32
+        // (4 bytes/sample) so peaks survive until the whole recording is analyzed.
+        // Compare sample counts rather than raw byte lengths.
         const origBytes = origPcm.size ?? 0;
         const denBytes = denPcm.size ?? 0;
-        const sampleDelta = Math.abs(origBytes - denBytes) / 2;
+        const sampleDelta = Math.abs(origBytes / 2 - denBytes / 4);
         if (sampleDelta > MAX_PCM_SAMPLE_DELTA) {
           throw new Error(
             `Original and denoised audio lengths diverged by ${sampleDelta.toFixed(0)} samples ` +
@@ -895,11 +900,24 @@ export default function RecordingScreen() {
         // recording has been denoised and the queue fully drained. It never
         // runs during recording, and only when the user explicitly enabled it
         // (the toggle-off case must be honored, so disabled => no trim map).
-        const denWavResult = await PCMtoWav(
-          denPcm,
-          SAMPLE_RATE,
-          silenceTrim.enabled ? silenceTrim : undefined,
-        );
+        const denPcm16 = new fs.File(fs.Paths.cache, `den16_${timestamp}.pcm`);
+        let denWavResult: Awaited<ReturnType<typeof PCMtoWav>>;
+        try {
+          await convertFloatPCMToInt16PCM(denPcm, denPcm16, -2.0);
+          denWavResult = await PCMtoWav(
+            denPcm16,
+            SAMPLE_RATE,
+            silenceTrim.enabled ? silenceTrim : undefined,
+          );
+        } finally {
+          if (denPcm16.exists) {
+            try {
+              denPcm16.delete();
+            } catch (err) {
+              console.warn("Failed to delete temporary denoised PCM:", err);
+            }
+          }
+        }
         const denWav = denWavResult.file;
 
         setFinalOriginalWav(origWav);
