@@ -24,6 +24,8 @@ if actual != required:
 PY
 
 mkdir -p "$OUTPUT_DIR"
+WORK_DIR="$(mktemp -d)"
+trap 'rm -rf "$WORK_DIR"' EXIT
 
 for model in dpdfnet2 dpdfnet4 dpdfnet8; do
   input="$SOURCE_DIR/$model.onnx"
@@ -31,13 +33,17 @@ for model in dpdfnet2 dpdfnet4 dpdfnet8; do
     echo "Missing ONNX model: $input" >&2
     exit 1
   fi
+  cp "$input" "$WORK_DIR/$model.onnx"
+done
 
-  python -m onnxruntime.tools.convert_onnx_models_to_ort \
-    --optimization_style Fixed \
-    --target_platform arm \
-    --output_dir "$OUTPUT_DIR" \
-    "$input"
+# Convert all three together so required_operators.config covers every model.
+python -m onnxruntime.tools.convert_onnx_models_to_ort \
+  --optimization_style Fixed \
+  --target_platform arm \
+  --output_dir "$OUTPUT_DIR" \
+  "$WORK_DIR"
 
+for model in dpdfnet2 dpdfnet4 dpdfnet8; do
   output="$OUTPUT_DIR/$model.ort"
   if [[ ! -s "$output" ]]; then
     echo "ORT conversion did not create $output" >&2
