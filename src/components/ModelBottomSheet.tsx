@@ -171,10 +171,23 @@ export default function ModelBottomSheet({
       if (picked.canceled || !picked.assets?.length) return;
 
       const file = picked.assets[0];
-      // Choose target model based on file name or prompt
-      // GTCRN is the only downloadable model; a manually picked artifact is
-      // always imported as that model (it is verified by bytes + SHA-256).
-      const targetId: ModelId = "gtcrn";
+      // Select the matching registry entry from the artifact name. Importing
+      // every file as GTCRN made DPDFNet imports fail the size/hash check.
+      const artifactName = file.name.toLowerCase();
+      let targetId: ModelId;
+      if (/dpdfnet[-_]?2/.test(artifactName)) {
+        targetId = "dpdfnet2";
+      } else if (/dpdfnet[-_]?4/.test(artifactName)) {
+        targetId = "dpdfnet4";
+      } else if (/dpdfnet[-_]?8/.test(artifactName)) {
+        targetId = "dpdfnet8";
+      } else if (artifactName.includes("gtcrn")) {
+        targetId = "gtcrn";
+      } else {
+        throw new Error(
+          "File name must identify a supported model: dpdfnet2, dpdfnet4, dpdfnet8, or gtcrn.",
+        );
+      }
 
       setRows((prev) => ({ ...prev, [targetId]: { kind: "downloading", fraction: 0 } }));
       await importModelFile(targetId, file.uri);
@@ -392,7 +405,7 @@ export default function ModelBottomSheet({
             <View style={styles.bottomImportSection}>
               <TouchableOpacity style={styles.importBtn} onPress={handleImportFile}>
                 <Feather name="folder-plus" size={16} color={COLORS.subtext} />
-                <Text style={styles.importBtnText}>Import .ort file from storage</Text>
+                <Text style={styles.importBtnText}>Import model file (.ort / .onnx)</Text>
               </TouchableOpacity>
               <Text style={styles.privacyNote}>
                 All models run 100% locally on your device CPU. No audio is ever uploaded.
