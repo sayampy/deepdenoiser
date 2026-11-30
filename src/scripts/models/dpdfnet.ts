@@ -75,6 +75,7 @@ export class DpdfnetAdapter implements DenoiseEngine {
   private state = new Float32Array(0);
   private stateTensor: Tensor | null = null;
   private specTensor: Tensor | null = null;
+  private feeds: Record<string, Tensor> | null = null;
 
   private readonly window = new Float32Array(FFT);
   private readonly analysis = new Float32Array(FFT);
@@ -219,6 +220,10 @@ export class DpdfnetAdapter implements DenoiseEngine {
     this.state = this.initialState.slice();
     this.specTensor = new Tensor("float32", this.spec, [1, 1, BINS, 2]);
     this.stateTensor = new Tensor("float32", this.state, [stateSize]);
+    this.feeds = {
+      spec: this.specTensor,
+      state_in: this.stateTensor,
+    };
     this.resetStream();
   }
 
@@ -236,7 +241,7 @@ export class DpdfnetAdapter implements DenoiseEngine {
     pcm: Float32Array,
     options: DenoiseOptions = {},
   ): Promise<StreamStep> {
-    if (!this.session || !this.specTensor || !this.stateTensor) {
+    if (!this.session || !this.specTensor || !this.stateTensor || !this.feeds) {
       throw new Error("DPDFNet session is not loaded");
     }
 
@@ -351,6 +356,7 @@ export class DpdfnetAdapter implements DenoiseEngine {
     }
     this.specTensor = null;
     this.stateTensor = null;
+    this.feeds = null;
     this.initialState = new Float32Array(0);
     this.state = new Float32Array(0);
     this.resetStream();
@@ -375,10 +381,7 @@ export class DpdfnetAdapter implements DenoiseEngine {
     this.forwardDft(this.fftInput, this.fftOutput);
     this.spec.set(this.fftOutput);
 
-    const results = await this.session.run({
-      spec: this.specTensor,
-      state_in: this.stateTensor,
-    });
+    const results = await this.session.run(this.feeds);
 
     const enhanced = results.spec_e?.data as Float32Array | undefined;
     const nextState = results.state_out?.data as Float32Array | undefined;
