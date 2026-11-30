@@ -34,7 +34,7 @@ export async function mixAudioVideo(
 export async function decodeToPCM(
   inputUri: string,
   outputUri: string,
-): Promise<{ path: string; sampleRate: number }> {
+): Promise<{ path: string; sampleRate: number; audioOffsetUs: number }> {
   return await AudioProcessorModule.decodeToPCM(inputUri, outputUri);
 }
 
