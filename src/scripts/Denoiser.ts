@@ -66,7 +66,20 @@ export class DeepFilterNet {
                 interOpNumThreads: 1, // Serial recurrent graph
                 intraOpNumThreads: preferredIntraOpThreads(),
             };
-            this.session = await InferenceSession.create(modelPath, options);
+            try {
+                this.session = await InferenceSession.create(modelPath, options);
+            } catch (xnnpackError) {
+                // Some devices ship an ORT build without a compatible XNNPACK
+                // kernel. Keep the model usable through the portable CPU EP.
+                console.warn(
+                    "DeepFilterNet XNNPACK initialisation failed; retrying with CPU EP.",
+                    xnnpackError,
+                );
+                this.session = await InferenceSession.create(modelPath, {
+                    ...options,
+                    executionProviders: ["cpu"],
+                });
+            }
         } catch (e) {
             console.error(`Failed to load model: ${e}`);
             throw e;
