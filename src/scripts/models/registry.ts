@@ -7,6 +7,8 @@
  *    stateful tensors that must be reset per run).
  *  - GTCRN is a tiny streaming STFT model with explicit cache tensors and a
  *    256-sample hop, fast enough for live recording.
+ *  - DPDFNet is a recurrent complex-STFT model with a flat state vector and a
+ *    160-sample hop.
  *
  * Forcing those into one API is what makes model selection brittle, so each
  * entry declares its contract as data and the runtime adapters
