@@ -917,6 +917,13 @@ export default function RecordingScreen() {
               console.warn("Failed to delete temporary denoised PCM:", err);
             }
           }
+          if (denPcm.exists) {
+            try {
+              denPcm.delete();
+            } catch (err) {
+              console.warn("Failed to delete temporary Float32 recording:", err);
+            }
+          }
         }
         const denWav = denWavResult.file;
 
