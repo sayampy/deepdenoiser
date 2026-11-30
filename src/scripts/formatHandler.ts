@@ -62,7 +62,7 @@ export async function toWav(file: fs.File): Promise<fs.File> {
 export async function decodeToPCMFile(
   file: fs.File,
   outputUri?: string,
-): Promise<{ file: fs.File; sampleRate: number }> {
+): Promise<{ file: fs.File; sampleRate: number; audioOffsetUs: number }> {
   try {
     const outputFile = outputUri
       ? new fs.File(outputUri)
@@ -71,7 +71,11 @@ export async function decodeToPCMFile(
       file.uri,
       outputFile.uri,
     );
-    return { file: outputFile, sampleRate: result.sampleRate };
+    return {
+      file: outputFile,
+      sampleRate: result.sampleRate,
+      audioOffsetUs: result.audioOffsetUs ?? 0,
+    };
   } catch (error) {
     // MediaExtractor can fail to parse WAV files on some devices.
     // Fall back to direct RIFF/WAVE parsing for .wav files.
@@ -82,7 +86,7 @@ export async function decodeToPCMFile(
           ? new fs.File(outputUri)
           : new fs.File(fs.Paths.cache, `denoised_${Date.now()}.pcm`);
         const result = await extractWavAudio(file.uri, outputFile.uri);
-        return { file: outputFile, sampleRate: result.sampleRate };
+        return { file: outputFile, sampleRate: result.sampleRate, audioOffsetUs: 0 };
       } catch (wavError) {
         throw new Error(
           `PCM decoding failed: ${wavError instanceof Error ? wavError.message : String(wavError)}`,
@@ -458,42 +462,45 @@ export async function writePCMChunk(
  * Copy through a staging file in bounded chunks: the PCM can be hundreds of
  * megabytes, and rewriting the same file in place cannot shrink it.
  */
-export async function alignPCMToSampleCount(
+/**
+ * Align a raw PCM staging file to an exact sample count without moving its head.
+ * Model startup latency has already been removed by the engine, so any surplus
+ * belongs at the tail. A short stream is padded at the tail with silence.
+ */
+async function alignRawPCMToSampleCount(
   file: fs.File,
   targetSamples: number,
+  bytesPerSample: 2 | 4,
 ): Promise<void> {
-  if (!file.exists) throw new Error(`Audio data is missing (${file.name}).`);
-
+  if (!file.exists) throw new Error("Audio data is missing (" + file.name + ").");
   const size = file.size ?? 0;
-  if (size % 2 !== 0) {
-    throw new Error(`Invalid PCM data in ${file.name}: odd byte count.`);
+  if (size % bytesPerSample !== 0) {
+    throw new Error("Invalid PCM data in " + file.name + ": byte count is not sample-aligned.");
   }
+
   const target = Math.floor(targetSamples);
-  if (target < 0) throw new Error("Invalid target sample count.");
+  if (!Number.isFinite(target) || target < 0) throw new Error("Invalid target sample count.");
+  const targetBytes = target * bytesPerSample;
+  if (size === targetBytes) return;
 
-  const currentSamples = size / 2;
-  if (currentSamples === target) return;
-
-  const skipBytes = currentSamples > target ? (currentSamples - target) * 2 : 0;
-  const targetBytes = target * 2;
+  const extension = bytesPerSample === 4 ? "f32" : "pcm";
   const aligned = new fs.File(
     fs.Paths.cache,
-    `aligned_${Date.now()}_${Math.random().toString(36).slice(2)}.pcm`,
+    "aligned_" + Date.now() + "_" + Math.random().toString(36).slice(2) + "." + extension,
   );
   const source = file.open();
   try {
-    source.offset = skipBytes;
+    source.offset = 0;
     let written = 0;
+    const copyBytes = Math.min(size, targetBytes);
     const chunkBytes = 256 * 1024;
-    while (written < targetBytes) {
-      const length = Math.min(chunkBytes, targetBytes - written);
+    while (written < copyBytes) {
+      const length = Math.min(chunkBytes, copyBytes - written);
       const bytes = source.readBytesSync(length);
       if (bytes.byteLength === 0) break;
       await aligned.write(bytes, { append: written > 0 });
       written += bytes.byteLength;
     }
-    // Denoiser produced fewer samples than the source: pad the tail so the
-    // timeline keeps its original length.
     while (written < targetBytes) {
       const length = Math.min(chunkBytes, targetBytes - written);
       await aligned.write(new Uint8Array(length), { append: true });
@@ -504,19 +511,119 @@ export async function alignPCMToSampleCount(
   }
 
   try {
-    // Atomic swap for the stage/cache file the caller still holds a reference
-    // to; the `File` object keeps pointing at the same path after the move.
     await aligned.move(file, { overwrite: true });
   } catch (error) {
     if (aligned.exists) {
-      try {
-        aligned.delete();
-      } catch {
-        // Ignore cleanup failure; the caller reports the original move error.
-      }
+      try { aligned.delete(); } catch { /* preserve the original error */ }
     }
     throw error;
   }
+}
+
+export async function alignPCMToSampleCount(
+  file: fs.File,
+  targetSamples: number,
+): Promise<void> {
+  await alignRawPCMToSampleCount(file, targetSamples, 2);
+}
+
+export async function alignFloatPCMToSampleCount(
+  file: fs.File,
+  targetSamples: number,
+): Promise<void> {
+  await alignRawPCMToSampleCount(file, targetSamples, 4);
+}
+
+/** Write denoised samples losslessly as little-endian Float32 until peak analysis. */
+export async function writeFloatPCMChunk(
+  file: fs.File,
+  chunk: Float32Array,
+  append: boolean,
+): Promise<void> {
+  await file.write(
+    new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+    { append },
+  );
+}
+
+/**
+ * Convert Float32 PCM to 16-bit PCM using one whole-file gain value.
+ * This preserves the waveform shape: no hard clipping, brick-wall limiting,
+ * or block-to-block gain changes are introduced.
+ */
+export async function convertFloatPCMToInt16PCM(
+  sourceFile: fs.File,
+  outputFile: fs.File,
+  targetPeakDb = -2.0,
+): Promise<{ peak: number; gain: number }> {
+  if (!sourceFile.exists) throw new Error("Float PCM is missing (" + sourceFile.name + ").");
+  const size = sourceFile.size ?? 0;
+  if (size === 0 || size % 4 !== 0) {
+    throw new Error("Invalid Float32 PCM data in " + sourceFile.name + ".");
+  }
+
+  const bytesPerRead = 1024 * 1024;
+  let peak = 0;
+  const scan = sourceFile.open();
+  try {
+    let offset = 0;
+    while (offset < size) {
+      scan.offset = offset;
+      const bytes = scan.readBytesSync(Math.min(bytesPerRead, size - offset));
+      if (bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) {
+        throw new Error("Could not read complete Float32 samples from " + sourceFile.name + ".");
+      }
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let i = 0; i < bytes.byteLength; i += 4) {
+        const value = view.getFloat32(i, true);
+        if (Number.isFinite(value)) peak = Math.max(peak, Math.abs(value));
+      }
+      offset += bytes.byteLength;
+    }
+  } finally {
+    scan.close();
+  }
+
+  const safePeakDb = Math.min(0, targetPeakDb);
+  const ceiling = Math.pow(10, safePeakDb / 20);
+  const gain = peak > ceiling ? ceiling / peak : 1;
+  if (outputFile.exists) outputFile.delete();
+
+  const input = sourceFile.open();
+  try {
+    let offset = 0;
+    let writtenSamples = 0;
+    while (offset < size) {
+      input.offset = offset;
+      const bytes = input.readBytesSync(Math.min(bytesPerRead, size - offset));
+      if (bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) {
+        throw new Error("Could not convert complete Float32 samples from " + sourceFile.name + ".");
+      }
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const pcm = new Int16Array(bytes.byteLength / 4);
+      for (let i = 0; i < pcm.length; i++) {
+        const raw = view.getFloat32(i * 4, true);
+        const scaled = (Number.isFinite(raw) ? raw : 0) * gain * 32768;
+        pcm[i] = Math.max(-32768, Math.min(32767, Math.round(scaled)));
+      }
+      await outputFile.write(new Uint8Array(pcm.buffer), {
+        append: writtenSamples > 0,
+      });
+      writtenSamples += pcm.length;
+      offset += bytes.byteLength;
+    }
+    if (writtenSamples !== size / 4) {
+      throw new Error("Float32 to PCM conversion was incomplete for " + sourceFile.name + ".");
+    }
+  } finally {
+    input.close();
+  }
+
+  if (gain < 1) {
+    console.info("Applied " + (20 * Math.log10(gain)).toFixed(2) +
+      " dB of constant peak headroom before 16-bit PCM export.");
+  }
+  return { peak, gain };
 }
 
 export async function ArraytoPCM(f32array: Float32Array): Promise<fs.File> {
@@ -605,6 +712,7 @@ export async function mergeAudioVideo(
   video: fs.File,
   audio: fs.File,
   trim?: { startUs: number; endUs: number; trimmed: boolean },
+  audioOffsetUs = 0,
 ): Promise<fs.File> {
   let transcodedAudio: fs.File | null = null;
   try {
@@ -647,9 +755,12 @@ export async function mergeAudioVideo(
       video.uri,
       transcodedAudio.uri,
       outputFile.uri,
-      trim && trim.trimmed
-        ? { enabled: true, startUs: trim.startUs, endUs: trim.endUs }
-        : undefined,
+      {
+        enabled: trim?.trimmed ?? false,
+        startUs: trim?.startUs ?? 0,
+        endUs: trim?.endUs ?? 0,
+        audioOffsetUs,
+      },
     );
 
     if (!outputFile.exists || (outputFile.size ?? 0) === 0) {
