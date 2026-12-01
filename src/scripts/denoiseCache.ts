@@ -319,6 +319,7 @@ const MAX_CACHED_DENOISES = 8;
 interface DecodeEntry {
   path: string;
   sampleRate: number;
+  audioOffsetUs: number;
   createdAt: number;
 }
 
@@ -334,7 +335,7 @@ export function buildInputIdentity(input: fs.File): string {
 
 /** Key for the decode layer (input identity only — settings-agnostic). */
 export function buildDecodeKey(input: fs.File): string {
-  return ["dec-v1", buildInputIdentity(input)].join("|");
+  return ["dec-v2", buildInputIdentity(input)].join("|");
 }
 
 /** Key for the denoise layer (input identity + denoise settings). */
@@ -349,7 +350,7 @@ export function buildDenoiseKey(
   return [
     // v3: invalidates denoised PCM written before the streaming frame-offset
     // fix; v2 added the model id and strength to the key.
-    "dn-v3",
+    "dn-v4-safe16",
     buildInputIdentity(input),
     settings.modelId,
     settings.strength,
@@ -366,7 +367,7 @@ export function stagePcmPath(prefix: "stage_dec" | "stage_dn"): string {
 
 export async function lookupDecodedPCM(
   key: string,
-): Promise<{ file: fs.File; sampleRate: number } | null> {
+): Promise<{ file: fs.File; sampleRate: number; audioOffsetUs: number } | null> {
   const index = await readJsonIndex<DecodeEntry>(DECODE_INDEX_NAME);
   const entry = index[key];
   if (!entry) return null;
@@ -376,7 +377,11 @@ export async function lookupDecodedPCM(
     await writeJsonIndex(DECODE_INDEX_NAME, index);
     return null;
   }
-  return { file, sampleRate: entry.sampleRate };
+  return {
+    file,
+    sampleRate: entry.sampleRate,
+    audioOffsetUs: entry.audioOffsetUs ?? 0,
+  };
 }
 
 /**
@@ -387,6 +392,7 @@ export async function storeDecodedPCM(
   key: string,
   file: fs.File,
   sampleRate: number,
+  audioOffsetUs = 0,
 ): Promise<void> {
   const index = await readJsonIndex<DecodeEntry>(DECODE_INDEX_NAME);
 
@@ -401,7 +407,7 @@ export async function storeDecodedPCM(
     throw new Error("Decoded PCM could not be stored durably");
   }
 
-  index[key] = { path: target.uri, sampleRate, createdAt: Date.now() };
+  index[key] = { path: target.uri, sampleRate, audioOffsetUs, createdAt: Date.now() };
   pruneOldest(index, MAX_CACHED_DECODES);
   await writeJsonIndex(DECODE_INDEX_NAME, index);
 }
@@ -460,6 +466,10 @@ export async function storeDenoisedPCM(key: string, file: fs.File): Promise<void
 const TEMP_CACHE_PATTERNS: RegExp[] = [
   /^orig_\d+\.pcm$/,
   /^den_\d+\.pcm$/,
+  /^den_\d+\.f32$/,
+  /^den16_\d+\.pcm$/,
+  /^stage_dn_\d+_[a-z0-9]+\.f32$/,
+  /^denoised_pcm16_\d+\.pcm$/,
   /^denoised_\d+\.pcm$/,
   /^denoised_\d+\.m4a$/,
   /^denoised_\d+\.wav$/,

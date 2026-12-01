@@ -2,6 +2,7 @@ import {
   decodeToPCM,
   extractAndTranscodeAudio,
   extractWavAudio,
+  getMediaDurationUs,
   mixAudioVideo,
   pcmToWav as nativePcmToWav
 } from "@/modules/AudioProcessorModule";
@@ -61,7 +62,7 @@ export async function toWav(file: fs.File): Promise<fs.File> {
 export async function decodeToPCMFile(
   file: fs.File,
   outputUri?: string,
-): Promise<{ file: fs.File; sampleRate: number }> {
+): Promise<{ file: fs.File; sampleRate: number; audioOffsetUs: number }> {
   try {
     const outputFile = outputUri
       ? new fs.File(outputUri)
@@ -70,7 +71,11 @@ export async function decodeToPCMFile(
       file.uri,
       outputFile.uri,
     );
-    return { file: outputFile, sampleRate: result.sampleRate };
+    return {
+      file: outputFile,
+      sampleRate: result.sampleRate,
+      audioOffsetUs: result.audioOffsetUs ?? 0,
+    };
   } catch (error) {
     // MediaExtractor can fail to parse WAV files on some devices.
     // Fall back to direct RIFF/WAVE parsing for .wav files.
@@ -81,7 +86,7 @@ export async function decodeToPCMFile(
           ? new fs.File(outputUri)
           : new fs.File(fs.Paths.cache, `denoised_${Date.now()}.pcm`);
         const result = await extractWavAudio(file.uri, outputFile.uri);
-        return { file: outputFile, sampleRate: result.sampleRate };
+        return { file: outputFile, sampleRate: result.sampleRate, audioOffsetUs: 0 };
       } catch (wavError) {
         throw new Error(
           `PCM decoding failed: ${wavError instanceof Error ? wavError.message : String(wavError)}`,
@@ -139,10 +144,27 @@ export async function PCMtoWav(
  * folds the whole 16-24 kHz band into the speech band, and upsampling back
  * leaves spectral images that are audible as chirping/metallic artifacts.
  */
+/**
+ * Carry for chunked resampling. Pass the same object to every `resample` call
+ * for one file so the fractional position and filter history survive chunk
+ * boundaries; omit it for a one-shot resample of a complete buffer.
+ */
+export interface ResampleState {
+  /** Total source samples consumed across all chunks. */
+  inputSamples: number;
+  /** Number of output samples already produced. */
+  outputSamples: number;
+  /** Last `2 * half + 2` input samples, including FIR look-ahead carry. */
+  history: Int16Array | Float32Array;
+  historyIsInt16: boolean;
+}
+
 export function resample(
   input: Int16Array | Float32Array,
   inputRate: number,
-  outputRate: number
+  outputRate: number,
+  state?: ResampleState,
+  flush = false,
 ): Float32Array {
   if (inputRate === outputRate) {
     if (input instanceof Float32Array) return input;
@@ -152,14 +174,44 @@ export function resample(
   }
 
   const ratio = inputRate / outputRate;
-  const outputLength = Math.round(input.length / ratio);
+  const inputOffset = state?.inputSamples ?? 0;
+  const inputEnd = inputOffset + input.length;
+  const firstOutput = state?.outputSamples ?? 0;
+  const half = 24;
+
+  // Do not emit samples whose symmetric FIR window reaches beyond the current
+  // chunk. The next chunk supplies that look-ahead. At EOF, flush the remaining
+  // samples with zero-padding, matching a one-shot resample of the same input.
+  const outputEnd = state
+    ? flush
+      ? Math.round(inputEnd / ratio)
+      : Math.max(
+          firstOutput,
+          Math.ceil((inputEnd - half - 0.5) / ratio),
+        )
+    : Math.round(input.length / ratio);
+  const outputLength = Math.max(0, outputEnd - firstOutput);
   const output = new Float32Array(outputLength);
   const isInt16 = input instanceof Int16Array;
+
   // Cutoff at 90% of the destination Nyquist, expressed in input samples.
   const cutoff = Math.min(0.5, 0.45 / ratio);
-  const half = 24;
+  const history = state?.history;
   const sample = (idx: number): number => {
-    if (idx < 0 || idx >= input.length) return 0;
+    if (idx < 0) {
+      // Negative indices belong to the previous chunk. Positive indices must
+      // always read from the current input; the old stateful path accidentally
+      // routed both sides through history and returned NaN for normal samples.
+      if (state && history) {
+        const back = -idx;
+        if (back <= history.length) {
+          const value = history[history.length - back];
+          return state.historyIsInt16 ? value / 32768.0 : value;
+        }
+      }
+      return 0;
+    }
+    if (idx >= input.length) return 0;
     return isInt16 ? input[idx] / 32768.0 : input[idx];
   };
 
@@ -174,8 +226,11 @@ export function resample(
   }
 
   for (let i = 0; i < outputLength; i++) {
-    const pos = i * ratio;
-    const center = Math.round(pos);
+    // Compute phase from the global output index before translating the center
+    // into chunk-local coordinates. Subtracting a large input offset first can
+    // perturb exact half-sample phases and create periodic clicks at 44.1 kHz.
+    const pos = (firstOutput + i) * ratio;
+    const center = Math.round(pos) - inputOffset;
     const fraction = pos - Math.floor(pos);
     // Fine quantisation keeps fractions that straddle 0.5 in separate
     // buckets: the sinc argument flips from -fraction to 1-fraction there.
@@ -205,14 +260,39 @@ export function resample(
     let acc = 0;
     for (let t = 0; t < kernel.offsets.length; t++) {
       const idx = center + kernel.offsets[t];
-      if (idx >= 0 && idx < input.length) acc += sample(idx) * kernel.weights[t];
+      acc += sample(idx) * kernel.weights[t];
     }
     output[i] = kernel.sum !== 0 ? acc / kernel.sum : sample(center);
   }
 
+  if (state) {
+    state.inputSamples = inputEnd;
+    state.outputSamples = outputEnd;
+
+    // Keep enough history for the next chunk's first delayed output samples:
+    // those windows can reach almost 2 * half samples behind the new boundary.
+    if (input.length > 0) {
+      const keep = half * 2 + 2;
+      const fromInput = Math.min(input.length, keep);
+      const fromHistory = Math.min(
+        history?.length ?? 0,
+        keep - fromInput,
+      );
+      const nextHistory = state.historyIsInt16
+        ? new Int16Array(fromHistory + fromInput)
+        : new Float32Array(fromHistory + fromInput);
+      if (fromHistory > 0 && history) {
+        nextHistory.set(history.subarray(history.length - fromHistory), 0);
+      }
+      if (fromInput > 0) {
+        nextHistory.set(input.subarray(input.length - fromInput), fromHistory);
+      }
+      state.history = nextHistory;
+    }
+  }
+
   return output;
 }
-
 export async function PCMtoArray(
   file: fs.File,
   inputRate?: number,
@@ -287,6 +367,12 @@ export async function readPCMChunks(
   }
 
   const handle = file.open();
+  // One resample state for the whole file: without it each chunk restarts the
+  // filter at phase 0 with a zero-padded kernel (an audible click per chunk).
+  const resampleState: ResampleState | undefined =
+    inputRate && targetRate && inputRate !== targetRate
+      ? { inputSamples: 0, outputSamples: 0, history: new Int16Array(0), historyIsInt16: true }
+      : undefined;
   try {
     const bytesPerChunk = chunkSize * 2;
     let offset = 0;
@@ -311,7 +397,7 @@ export async function readPCMChunks(
 
       let floatChunk: Float32Array;
       if (inputRate && targetRate && inputRate !== targetRate) {
-        floatChunk = resample(pcmChunk, inputRate, targetRate);
+        floatChunk = resample(pcmChunk, inputRate, targetRate, resampleState);
       } else {
         floatChunk = new Float32Array(pcmChunk.length);
         for (let i = 0; i < pcmChunk.length; i++) {
@@ -321,6 +407,19 @@ export async function readPCMChunks(
 
       await onChunk(floatChunk, inputSamples);
       offset += bytes.byteLength;
+    }
+
+    // Emit the FIR look-ahead held back at chunk boundaries. This keeps the
+    // concatenated output sample-exact and avoids zero-padding every 5 seconds.
+    if (resampleState && inputRate && targetRate && inputRate !== targetRate) {
+      const tail = resample(
+        new Int16Array(0),
+        inputRate,
+        targetRate,
+        resampleState,
+        true,
+      );
+      if (tail.length > 0) await onChunk(tail, 0);
     }
   } finally {
     try {
@@ -351,54 +450,44 @@ export async function writePCMChunk(
 }
 
 /**
- * Force a raw 16-bit mono PCM file to an exact sample count.
- *
- * A streaming denoiser's final flush can emit a few samples more or fewer than
- * the source contained. Those surplus samples are the model's alignment
- * padding at the HEAD of the stream, so they must be dropped — otherwise the
- * audible content is shifted later than the source (and than the video track).
- * If the engine came up short, silence is appended so the timeline still ends
- * exactly where the source did.
- *
- * Copy through a staging file in bounded chunks: the PCM can be hundreds of
- * megabytes, and rewriting the same file in place cannot shrink it.
+ * Align a raw PCM staging file to an exact sample count without moving its head.
+ * Model startup latency has already been removed by the engine, so any surplus
+ * belongs at the tail. A short stream is padded at the tail with silence.
  */
-export async function alignPCMToSampleCount(
+async function alignRawPCMToSampleCount(
   file: fs.File,
   targetSamples: number,
+  bytesPerSample: 2 | 4,
 ): Promise<void> {
-  if (!file.exists) throw new Error(`Audio data is missing (${file.name}).`);
-
+  if (!file.exists) throw new Error("Audio data is missing (" + file.name + ").");
   const size = file.size ?? 0;
-  if (size % 2 !== 0) {
-    throw new Error(`Invalid PCM data in ${file.name}: odd byte count.`);
+  if (size % bytesPerSample !== 0) {
+    throw new Error("Invalid PCM data in " + file.name + ": byte count is not sample-aligned.");
   }
+
   const target = Math.floor(targetSamples);
-  if (target < 0) throw new Error("Invalid target sample count.");
+  if (!Number.isFinite(target) || target < 0) throw new Error("Invalid target sample count.");
+  const targetBytes = target * bytesPerSample;
+  if (size === targetBytes) return;
 
-  const currentSamples = size / 2;
-  if (currentSamples === target) return;
-
-  const skipBytes = currentSamples > target ? (currentSamples - target) * 2 : 0;
-  const targetBytes = target * 2;
+  const extension = bytesPerSample === 4 ? "f32" : "pcm";
   const aligned = new fs.File(
     fs.Paths.cache,
-    `aligned_${Date.now()}_${Math.random().toString(36).slice(2)}.pcm`,
+    "aligned_" + Date.now() + "_" + Math.random().toString(36).slice(2) + "." + extension,
   );
   const source = file.open();
   try {
-    source.offset = skipBytes;
+    source.offset = 0;
     let written = 0;
+    const copyBytes = Math.min(size, targetBytes);
     const chunkBytes = 256 * 1024;
-    while (written < targetBytes) {
-      const length = Math.min(chunkBytes, targetBytes - written);
+    while (written < copyBytes) {
+      const length = Math.min(chunkBytes, copyBytes - written);
       const bytes = source.readBytesSync(length);
       if (bytes.byteLength === 0) break;
       await aligned.write(bytes, { append: written > 0 });
       written += bytes.byteLength;
     }
-    // Denoiser produced fewer samples than the source: pad the tail so the
-    // timeline keeps its original length.
     while (written < targetBytes) {
       const length = Math.min(chunkBytes, targetBytes - written);
       await aligned.write(new Uint8Array(length), { append: true });
@@ -409,19 +498,119 @@ export async function alignPCMToSampleCount(
   }
 
   try {
-    // Atomic swap for the stage/cache file the caller still holds a reference
-    // to; the `File` object keeps pointing at the same path after the move.
     await aligned.move(file, { overwrite: true });
   } catch (error) {
     if (aligned.exists) {
-      try {
-        aligned.delete();
-      } catch {
-        // Ignore cleanup failure; the caller reports the original move error.
-      }
+      try { aligned.delete(); } catch { /* preserve the original error */ }
     }
     throw error;
   }
+}
+
+export async function alignPCMToSampleCount(
+  file: fs.File,
+  targetSamples: number,
+): Promise<void> {
+  await alignRawPCMToSampleCount(file, targetSamples, 2);
+}
+
+export async function alignFloatPCMToSampleCount(
+  file: fs.File,
+  targetSamples: number,
+): Promise<void> {
+  await alignRawPCMToSampleCount(file, targetSamples, 4);
+}
+
+/** Write denoised samples losslessly as little-endian Float32 until peak analysis. */
+export async function writeFloatPCMChunk(
+  file: fs.File,
+  chunk: Float32Array,
+  append: boolean,
+): Promise<void> {
+  await file.write(
+    new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength),
+    { append },
+  );
+}
+
+/**
+ * Convert Float32 PCM to 16-bit PCM using one whole-file gain value.
+ * This preserves the waveform shape: no hard clipping, brick-wall limiting,
+ * or block-to-block gain changes are introduced.
+ */
+export async function convertFloatPCMToInt16PCM(
+  sourceFile: fs.File,
+  outputFile: fs.File,
+  targetPeakDb = -2.0,
+): Promise<{ peak: number; gain: number }> {
+  if (!sourceFile.exists) throw new Error("Float PCM is missing (" + sourceFile.name + ").");
+  const size = sourceFile.size ?? 0;
+  if (size === 0 || size % 4 !== 0) {
+    throw new Error("Invalid Float32 PCM data in " + sourceFile.name + ".");
+  }
+
+  const bytesPerRead = 1024 * 1024;
+  let peak = 0;
+  const scan = sourceFile.open();
+  try {
+    let offset = 0;
+    while (offset < size) {
+      scan.offset = offset;
+      const bytes = scan.readBytesSync(Math.min(bytesPerRead, size - offset));
+      if (bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) {
+        throw new Error("Could not read complete Float32 samples from " + sourceFile.name + ".");
+      }
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      for (let i = 0; i < bytes.byteLength; i += 4) {
+        const value = view.getFloat32(i, true);
+        if (Number.isFinite(value)) peak = Math.max(peak, Math.abs(value));
+      }
+      offset += bytes.byteLength;
+    }
+  } finally {
+    scan.close();
+  }
+
+  const safePeakDb = Math.min(0, targetPeakDb);
+  const ceiling = Math.pow(10, safePeakDb / 20);
+  const gain = peak > ceiling ? ceiling / peak : 1;
+  if (outputFile.exists) outputFile.delete();
+
+  const input = sourceFile.open();
+  try {
+    let offset = 0;
+    let writtenSamples = 0;
+    while (offset < size) {
+      input.offset = offset;
+      const bytes = input.readBytesSync(Math.min(bytesPerRead, size - offset));
+      if (bytes.byteLength === 0 || bytes.byteLength % 4 !== 0) {
+        throw new Error("Could not convert complete Float32 samples from " + sourceFile.name + ".");
+      }
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      const pcm = new Int16Array(bytes.byteLength / 4);
+      for (let i = 0; i < pcm.length; i++) {
+        const raw = view.getFloat32(i * 4, true);
+        const scaled = (Number.isFinite(raw) ? raw : 0) * gain * 32768;
+        pcm[i] = Math.max(-32768, Math.min(32767, Math.round(scaled)));
+      }
+      await outputFile.write(new Uint8Array(pcm.buffer), {
+        append: writtenSamples > 0,
+      });
+      writtenSamples += pcm.length;
+      offset += bytes.byteLength;
+    }
+    if (writtenSamples !== size / 4) {
+      throw new Error("Float32 to PCM conversion was incomplete for " + sourceFile.name + ".");
+    }
+  } finally {
+    input.close();
+  }
+
+  if (gain < 1) {
+    console.info("Applied " + (20 * Math.log10(gain)).toFixed(2) +
+      " dB of constant peak headroom before 16-bit PCM export.");
+  }
+  return { peak, gain };
 }
 
 export async function ArraytoPCM(f32array: Float32Array): Promise<fs.File> {
@@ -497,10 +686,20 @@ export async function saveToDevice(
  * bytes used to surface much later as an opaque "Merge failed", and a mux that
  * silently wrote nothing produced a 0-byte MP4 that downloaded as "corrupt".
  */
+export /** Container duration in microseconds, or null when the OS cannot report it. */
+async function audioDurationUs(file: fs.File): Promise<number | null> {
+  try {
+    return await getMediaDurationUs(file.uri);
+  } catch {
+    return null;
+  }
+}
+
 export async function mergeAudioVideo(
   video: fs.File,
   audio: fs.File,
   trim?: { startUs: number; endUs: number; trimmed: boolean },
+  audioOffsetUs = 0,
 ): Promise<fs.File> {
   let transcodedAudio: fs.File | null = null;
   try {
@@ -522,14 +721,33 @@ export async function mergeAudioVideo(
       throw new Error("Audio could not be encoded for the video container.");
     }
 
+    // A short transcode is the classic "only the first seconds are denoised"
+    // failure: Litr resolves onCompleted without asserting it wrote the whole
+    // input, and the mux happily caps audio at the video duration. Compare
+    // encoded duration against the WAV we fed in and fail loudly instead.
+    const wavDurationUs = await audioDurationUs(audio);
+    const encodedDurationUs = await audioDurationUs(transcodedAudio);
+    if (
+      wavDurationUs !== null &&
+      encodedDurationUs !== null &&
+      encodedDurationUs + 250_000 < wavDurationUs
+    ) {
+      throw new Error(
+        `Audio encode was truncated (${(encodedDurationUs / 1_000_000).toFixed(1)}s of ${(wavDurationUs / 1_000_000).toFixed(1)}s). The video was not saved — retry, or export audio only.`,
+      );
+    }
+
     const outputFile = new fs.File(fs.Paths.cache, `denoised_${Date.now()}.mp4`);
     await mixAudioVideo(
       video.uri,
       transcodedAudio.uri,
       outputFile.uri,
-      trim && trim.trimmed
-        ? { enabled: true, startUs: trim.startUs, endUs: trim.endUs }
-        : undefined,
+      {
+        enabled: trim?.trimmed ?? false,
+        startUs: trim?.startUs ?? 0,
+        endUs: trim?.endUs ?? 0,
+        audioOffsetUs,
+      },
     );
 
     if (!outputFile.exists || (outputFile.size ?? 0) === 0) {

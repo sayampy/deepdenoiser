@@ -5,7 +5,11 @@ import * as theme from "@/src/constants/theme";
 import { importToDocuments, cleanupTempCache } from "@/src/scripts/denoiseCache";
 import { AppSettings, getSettings } from "@/src/scripts/settings";
 import { getSaveDirectoryName } from "@/src/scripts/saveDestinations";
-import { isSupportedMediaFile, isVideoFile } from "@/src/scripts/mediaFormats";
+import {
+  isSupportedMediaFile,
+  isVideoFile,
+  SUPPORTED_PICKER_MIME_TYPES,
+} from "@/src/scripts/mediaFormats";
 import Feather from "@expo/vector-icons/Feather";
 
 import * as DocumentPicker from "expo-document-picker";
@@ -15,7 +19,6 @@ import { useIncomingShare } from "expo-sharing";
 import { Host, LoadingIndicator } from "@expo/ui/jetpack-compose";
 import React, { useEffect, useRef, useState } from "react";
 import {
-  Alert,
   ScrollView,
   StyleSheet,
   Text,
@@ -25,6 +28,8 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useTheme } from "@/src/context/ThemeContext";
 import { useStyles } from "@/src/hooks/useStyles";
+
+const MIME_ALLOWLIST = SUPPORTED_PICKER_MIME_TYPES;
 
 export default function HomeScreen() {
   const router = useRouter();
@@ -36,6 +41,7 @@ export default function HomeScreen() {
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<Error | null>(null);
   const [isErrorModalVisible, setIsErrorModalVisible] = useState(false);
+  const [unsupportedMessage, setUnsupportedMessage] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings | null>(null);
   const { colorScheme } = useTheme();
   const styles = useStyles(makeStyles);
@@ -112,10 +118,13 @@ export default function HomeScreen() {
 
   const handleImportFile = async () => {
     try {
-      // Show all files: Android reports MKV/TS/Ogg MIME types inconsistently,
-      // so filtering on audio/* and video/* hides otherwise decodable files.
+      // Filtering on audio/* and video/* hides otherwise decodable files, so the
+      // picker has to stay unfiltered and the choice is validated below. The
+      // filter is still offered as a starting point via `type` on the dialog's
+      // MIME allow-list, which Android applies as a hint rather than a hard
+      // restriction on every provider.
       const result = await DocumentPicker.getDocumentAsync({
-        type: "*/*",
+        type: MIME_ALLOWLIST,
         copyToCacheDirectory: true,
       });
 
@@ -124,9 +133,8 @@ export default function HomeScreen() {
       if (result.assets && result.assets.length > 0) {
         const asset = result.assets[0];
         if (!isSupportedMediaFile(asset.name)) {
-          Alert.alert(
-            "Unsupported file",
-            "Choose an audio or video file supported by Android MediaCodec (MP3, M4A, WAV, FLAC, Ogg, AAC, AMR, MP4, MOV, 3GP, WebM, MKV, TS, AVI, MPEG).",
+          setUnsupportedMessage(
+            `${asset.name} is not an audio or video format Android can decode.\n\nSupported: MP3, M4A, WAV, FLAC, Ogg, AAC, AMR, MP4, MOV, 3GP, WebM, MKV, TS, AVI, MPEG.`,
           );
           return;
         }
@@ -153,10 +161,7 @@ export default function HomeScreen() {
   };
 
   const handleProceed = () => {
-    if (!tempFile) {
-      Alert.alert("No file", "Please select a file to continue.");
-      return;
-    }
+    if (!tempFile) return;
     router.push({
       pathname: "/processing/process",
       params: {
@@ -301,6 +306,16 @@ export default function HomeScreen() {
         visible={isErrorModalVisible}
         error={error}
         onClose={() => setIsErrorModalVisible(false)}
+      />
+
+      <ErrorModal
+        visible={unsupportedMessage !== null}
+        error={
+          unsupportedMessage
+            ? new Error(unsupportedMessage, { cause: "unsupported-format" })
+            : null
+        }
+        onClose={() => setUnsupportedMessage(null)}
       />
     </SafeAreaView>
   );

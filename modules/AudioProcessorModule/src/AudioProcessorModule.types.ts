@@ -43,4 +43,6 @@ export type VideoTrimConfig = {
   enabled: boolean;
   startUs: number;
   endUs: number;
+  /** Original audio start relative to the first video frame, in microseconds. */
+  audioOffsetUs: number;
 };

@@ -34,7 +34,7 @@ export async function mixAudioVideo(
 export async function decodeToPCM(
   inputUri: string,
   outputUri: string,
-): Promise<{ path: string; sampleRate: number }> {
+): Promise<{ path: string; sampleRate: number; audioOffsetUs: number }> {
   return await AudioProcessorModule.decodeToPCM(inputUri, outputUri);
 }
 
@@ -88,6 +88,10 @@ export async function saveFileToTree(
 
 export async function getFileSize(path: string): Promise<number> {
   return await AudioProcessorModule.getFileSize(path);
+}
+
+export async function getMediaDurationUs(path: string): Promise<number | null> {
+  return await AudioProcessorModule.getMediaDurationUs(path);
 }
 
 export async function sha256File(path: string): Promise<string> {

@@ -354,6 +354,7 @@ class MediaProcessor(private val context: Context) {
                 val trimEnabled = (trim?.get("enabled") as? Boolean) ?: false
                 val trimStartUs = (trim?.get("startUs") as? Number)?.toLong() ?: 0L
                 val trimEndUs = (trim?.get("endUs") as? Number)?.toLong() ?: Long.MAX_VALUE
+                val audioOffsetUs = (trim?.get("audioOffsetUs") as? Number)?.toLong() ?: 0L
                 var muxer: MediaMuxer? = null
                 var videoExtractor: MediaExtractor? = null
                 var audioExtractor: MediaExtractor? = null
@@ -478,14 +479,11 @@ class MediaProcessor(private val context: Context) {
                     val buffer = ByteBuffer.allocate(bufferSize)
                     val bufferInfo = MediaCodec.BufferInfo()
 
-                    // ---- Timeline authority: the VIDEO track ----
-                    // Audio sample times only make sense relative to the video track.
-                    // The AAC encoder reports its own start time and the denoiser can
-                    // leave leading alignment padding, so writing audio timestamps
-                    // verbatim makes speech begin after the first video frame. Use one
-                    // constant offset (never a per-sample correction, which would break
-                    // per-track monotonicity) and stop at the end of the video so audio
-                    // can never extend past it.
+                    // Track timestamps do not always start together. The decoded PCM
+                    // cache carries the original audio-start offset, while the AAC
+                    // encoder may add a separate packet timestamp origin. Map the first
+                    // encoded AAC packet back to the source audio timeline, then rebase
+                    // both tracks from one shared non-negative timeline origin.
                     val videoDurationUs =
                             if (videoFormat.containsKey(MediaFormat.KEY_DURATION)) {
                                 val duration = videoFormat.getLong(MediaFormat.KEY_DURATION)
@@ -493,16 +491,29 @@ class MediaProcessor(private val context: Context) {
                             } else {
                                 Long.MAX_VALUE
                             }
-                    // With a trim the video PTS is rebased by -trimStartUs, so its
-                    // output window is [0, trimEndUs - trimStartUs). The WAV was
-                    // physically trimmed to that same window.
                     val trimmedWindowUs = trimEndUs - trimStartUs
-                    var videoStartUs: Long? = null
-                    var videoEndUs = Long.MAX_VALUE
-                    var audioTimestampOffsetUs: Long? = null
 
                     videoExtractor.selectTrack(videoTrack)
                     audioExtractor.selectTrack(audioTrack)
+                    val videoStartUs = videoExtractor.sampleTime
+                    val encodedAudioStartUs = audioExtractor.sampleTime
+                    if (videoStartUs == -1L || encodedAudioStartUs == -1L) {
+                        throw Exception("Could not read the first audio/video presentation timestamp")
+                    }
+
+                    val sourceAudioStartUs = videoStartUs + audioOffsetUs
+                    val trimVideoStartUs = sourceAudioStartUs + trimStartUs
+                    val trimVideoEndUs = sourceAudioStartUs + trimEndUs
+                    val timelineStartUs =
+                            if (trimEnabled) trimVideoStartUs
+                            else minOf(videoStartUs, sourceAudioStartUs)
+                    val audioTimestampOffsetUs =
+                            sourceAudioStartUs +
+                                    (if (trimEnabled) trimStartUs else 0L) -
+                                    encodedAudioStartUs
+                    val videoEndUs =
+                            if (videoDurationUs != Long.MAX_VALUE) videoStartUs + videoDurationUs
+                            else Long.MAX_VALUE
 
                     var videoEOS = false
                     var audioEOS = false
@@ -518,11 +529,12 @@ class MediaProcessor(private val context: Context) {
                         if (++muxIterations > maxMuxIterations) {
                             throw Exception("muxAudioVideo exceeded max iterations ($maxMuxIterations)")
                         }
+                        val nextAudioSourceTimeUs =
+                                audioExtractor.sampleTime + audioTimestampOffsetUs
                         val writeVideo =
                                 !videoEOS &&
                                         (audioEOS ||
-                                                videoExtractor.sampleTime <=
-                                                        audioExtractor.sampleTime)
+                                                videoExtractor.sampleTime <= nextAudioSourceTimeUs)
 
                         if (writeVideo) {
                             val sampleSize = videoExtractor.readSampleData(buffer, 0)
@@ -530,14 +542,8 @@ class MediaProcessor(private val context: Context) {
                                 videoEOS = true
                             } else {
                                 val sampleTimeUs = videoExtractor.sampleTime
-                                if (videoStartUs == null) {
-                                    videoStartUs = sampleTimeUs
-                                    if (!trimEnabled && videoDurationUs != Long.MAX_VALUE) {
-                                        videoEndUs = sampleTimeUs + videoDurationUs
-                                    }
-                                }
                                 if (trimEnabled) {
-                                    if (sampleTimeUs < trimStartUs || sampleTimeUs > trimEndUs) {
+                                    if (sampleTimeUs < trimVideoStartUs || sampleTimeUs > trimVideoEndUs) {
                                         // Outside the trimmed window — drop.
                                         if (!videoExtractor.advance()) videoEOS = true
                                         continue
@@ -553,9 +559,9 @@ class MediaProcessor(private val context: Context) {
                                         }
                                         videoTrimStarted = true
                                     }
-                                    bufferInfo.presentationTimeUs = sampleTimeUs - trimStartUs
+                                    bufferInfo.presentationTimeUs = sampleTimeUs - trimVideoStartUs
                                 } else {
-                                    bufferInfo.presentationTimeUs = sampleTimeUs
+                                    bufferInfo.presentationTimeUs = sampleTimeUs - timelineStartUs
                                 }
                                 bufferInfo.size = sampleSize
                                 bufferInfo.offset = 0
@@ -570,34 +576,24 @@ class MediaProcessor(private val context: Context) {
                                 audioEOS = true
                             } else {
                                 val audioTimeUs = audioExtractor.sampleTime
+                                val sourceAudioTimeUs = audioTimeUs + audioTimestampOffsetUs
                                 if (trimEnabled) {
-                                    // Keep the existing trimmed window: audio was cut to
-                                    // [trimStartUs, trimEndUs] before the AAC step and the
-                                    // video PTS was rebased to start at zero. Only add the
-                                    // upper bound so audio cannot outlast the video.
-                                    if (audioTimeUs >= trimmedWindowUs) {
+                                    // The WAV already contains the selected trim window.
+                                    if (audioTimeUs - encodedAudioStartUs >= trimmedWindowUs) {
                                         audioEOS = true
                                         continue
                                     }
-                                    bufferInfo.presentationTimeUs = audioTimeUs
+                                    bufferInfo.presentationTimeUs =
+                                            sourceAudioTimeUs - trimVideoStartUs
                                 } else {
-                                    // Anchor audio sample 0 at video t=0 with a single
-                                    // constant offset, then cap at the video's end.
-                                    if (audioTimestampOffsetUs == null) {
-                                        audioTimestampOffsetUs =
-                                                (videoStartUs ?: 0L) - audioTimeUs
-                                    }
-                                    val adjustedUs = audioTimeUs + audioTimestampOffsetUs!!
+                                    val adjustedUs = sourceAudioTimeUs - timelineStartUs
                                     if (adjustedUs < 0L) {
-                                        // Encoder padding ahead of the first frame: drop
-                                        // it instead of delaying all audible content.
                                         if (!audioExtractor.advance()) audioEOS = true
                                         continue
                                     }
                                     if (videoEndUs != Long.MAX_VALUE &&
-                                            adjustedUs >= videoEndUs
+                                            sourceAudioTimeUs >= videoEndUs
                                     ) {
-                                        // Audio cannot extend past the video timeline.
                                         audioEOS = true
                                         continue
                                     }
@@ -646,6 +642,28 @@ class MediaProcessor(private val context: Context) {
                 outputPath
             }
 
+    /** Container duration in microseconds, or null when unknown. */
+    suspend fun getMediaDurationUs(path: String): Long? =
+            withContext(Dispatchers.IO) {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    setDataSource(retriever, path)
+                    val us =
+                            retriever.extractMetadata(
+                                    MediaMetadataRetriever.METADATA_KEY_DURATION
+                            )?.toLongOrNull()
+                    if (us != null && us > 0) us else null
+                } catch (e: Exception) {
+                    null
+                } finally {
+                    try {
+                        retriever.release()
+                    } catch (e: Exception) {
+                        // Ignore
+                    }
+                }
+            }
+
     // (2) Audio Decoding to Raw PCM
     // Bypasses Litr. Drops down to MediaCodec to get raw byte buffers.
     suspend fun decodeToPCM(inputPath: String, outputPath: String): Map<String, Any> =
@@ -655,6 +673,7 @@ class MediaProcessor(private val context: Context) {
                 var outputStream: OutputStream? = null
                 var isCodecStarted = false
                 var sampleRate = 48000
+                var audioOffsetUs = 0L
 
                 try {
                     extractor = MediaExtractor()
@@ -680,7 +699,28 @@ class MediaProcessor(private val context: Context) {
                     if (audioTrackIndex == -1 || format == null)
                             throw Exception("No audio track found in $inputPath")
 
+                    // Capture the original audio/video start offset before decoding.
+                    // Raw PCM has no presentation timestamps, so carry this value
+                    // through the processing cache into the final video mux.
+                    val videoTrackIndex = findTrackIndex(extractor, "video/")
+                    var videoStartUs = 0L
+                    if (videoTrackIndex >= 0) {
+                        val timingExtractor = MediaExtractor()
+                        try {
+                            setDataSource(timingExtractor, inputPath)
+                            timingExtractor.selectTrack(videoTrackIndex)
+                            videoStartUs = timingExtractor.sampleTime
+                            if (videoStartUs == -1L) {
+                                throw Exception("Could not read the first video timestamp in $inputPath")
+                            }
+                        } finally {
+                            timingExtractor.release()
+                        }
+                    }
+
                     extractor.selectTrack(audioTrackIndex)
+                    var decodedAudioStartUs: Long? = null
+
                     val mime = format.getString(MediaFormat.KEY_MIME)
                             ?: throw Exception("MIME type missing for audio track in $inputPath")
                     
@@ -748,24 +788,34 @@ class MediaProcessor(private val context: Context) {
                         when {
                             outIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                                 if (isEOS) {
-                                    var tryAgainCount = 0
-                                    while (tryAgainCount < 5) {
+                                    // Drain the codec fully: it can hold a tail of
+                                    // buffered frames after EOS. Bailing out after a
+                                    // single successful drain (or one TRY_AGAIN)
+                                    // shortened the PCM, which truncated everything
+                                    // downstream — including muxed video audio.
+                                    var consecutiveIdle = 0
+                                    while (consecutiveIdle < 3) {
                                         val drainIndex = codec.dequeueOutputBuffer(info, 20000L)
                                         if (drainIndex == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                                            tryAgainCount++
+                                            consecutiveIdle++
                                             continue
                                         }
                                         if (drainIndex >= 0) {
+                                            consecutiveIdle = 0
                                             val drainBuffer = codec.getOutputBuffer(drainIndex)
                                                 ?: throw Exception("Output buffer null for index $drainIndex")
                                             drainBuffer.position(info.offset)
                                             drainBuffer.limit(info.offset + info.size)
+                                            if (info.size > 0 && decodedAudioStartUs == null) {
+                                                decodedAudioStartUs = info.presentationTimeUs
+                                            }
                                             if (channels > 1 && info.size > 0) {
                                                 writeDownmixedMono(drainBuffer, info, channels, outputStream!!)
                                             } else if (info.size > 0) {
                                                 writeMonoChunk(drainBuffer, info, outputStream!!)
                                             }
                                             codec.releaseOutputBuffer(drainIndex, false)
+                                            continue
                                         }
                                         break
                                     }
@@ -786,6 +836,9 @@ class MediaProcessor(private val context: Context) {
                                 val outBuffer = codec.getOutputBuffer(outIndex)
                                     ?: throw Exception("Output buffer null for index $outIndex")
 
+                                if (info.size > 0 && decodedAudioStartUs == null) {
+                                    decodedAudioStartUs = info.presentationTimeUs
+                                }
                                 if (channels > 1 && info.size > 0) {
                                     writeDownmixedMono(outBuffer, info, channels, outputStream!!)
                                 } else if (info.size > 0) {
@@ -798,6 +851,10 @@ class MediaProcessor(private val context: Context) {
                             }
                         }
                     }
+                    val decodedStartUs = decodedAudioStartUs
+                            ?: throw Exception("Decoder produced no audio samples for $inputPath")
+                    audioOffsetUs =
+                            if (videoTrackIndex >= 0) decodedStartUs - videoStartUs else 0L
                 } finally {
                     if (isCodecStarted) {
                         try {
@@ -814,7 +871,11 @@ class MediaProcessor(private val context: Context) {
                         // Ignore
                     }
                 }
-                mapOf("path" to outputPath, "sampleRate" to sampleRate)
+                mapOf(
+                        "path" to outputPath,
+                        "sampleRate" to sampleRate,
+                        "audioOffsetUs" to audioOffsetUs
+                )
             }
 
     // (4) PCM to WAV Conversion

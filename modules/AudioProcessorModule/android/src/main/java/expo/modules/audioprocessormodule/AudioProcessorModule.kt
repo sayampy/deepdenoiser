@@ -78,6 +78,18 @@ class AudioProcessorModule : Module() {
             }
         }
 
+        AsyncFunction("getMediaDurationUs") {
+                path: String,
+                promise: expo.modules.kotlin.Promise ->
+            moduleScope.launch {
+                try {
+                    val processor = MediaProcessor(appContext.reactContext ?: throw IllegalStateException("No context"))
+                    promise.resolve(processor.getMediaDurationUs(path))
+                } catch (e: Exception) {
+                    promise.reject("ERR_GET_DURATION", e.message ?: e.toString(), e)
+                }
+            }
+        }
         AsyncFunction("extractAndTranscodeAudio") {
                 input: String,
                 output: String,

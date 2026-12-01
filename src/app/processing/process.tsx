@@ -36,13 +36,14 @@ import {
   storeDenoisedPCM,
 } from "@/src/scripts/denoiseCache";
 import {
-  alignPCMToSampleCount,
+  alignFloatPCMToSampleCount,
+  convertFloatPCMToInt16PCM,
   decodeToPCMFile,
   mergeAudioVideo,
   PCMtoWav,
   readPCMChunks,
   sanitizeFileName,
-  writePCMChunk,
+  writeFloatPCMChunk,
 } from "@/src/scripts/formatHandler";
 import {
   getSettings,
@@ -75,7 +76,7 @@ import { useStyles } from "@/src/hooks/useStyles";
 
 // Outputs cached by older builds can carry model-alignment padding that the
 // new mux cannot see, so both cache layers are re-namespaced once.
-const AV_SYNC_CACHE_TAG = ":avsync1";
+const AV_SYNC_CACHE_TAG = ":avsync4-safe16-offset";
 
 export default function ProcessScreen() {
   const insets = useSafeAreaInsets();
@@ -219,10 +220,12 @@ export default function ProcessScreen() {
       const decodeKey = buildDecodeKey(originalFile);
       let pcmFile: fs.File;
       let sampleRate: number;
+      let sourceAudioOffsetUs = 0;
       const cachedDecode = await lookupDecodedPCM(decodeKey);
       if (cachedDecode) {
         pcmFile = cachedDecode.file;
         sampleRate = cachedDecode.sampleRate;
+        sourceAudioOffsetUs = cachedDecode.audioOffsetUs;
         setProgressText("Reusing cached audio...");
       } else {
         setProgressText("Extracting audio...");
@@ -232,8 +235,9 @@ export default function ProcessScreen() {
         );
         pcmFile = decoded.file;
         sampleRate = decoded.sampleRate;
+        sourceAudioOffsetUs = decoded.audioOffsetUs;
         try {
-          await storeDecodedPCM(decodeKey, pcmFile, sampleRate);
+          await storeDecodedPCM(decodeKey, pcmFile, sampleRate, sourceAudioOffsetUs);
         } catch (err) {
           console.warn("Failed to store decoded PCM cache:", err);
         }
@@ -285,6 +289,7 @@ export default function ProcessScreen() {
           normalize,
         }) + AV_SYNC_CACHE_TAG;
       let denoisedPcmFile: fs.File;
+      let denoisedPcmIsFloat = false;
       // Rate of the denoised PCM. Equals the model's native rate, which is not
       // always 48 kHz (the 16 kHz model would otherwise be written as a 3x
       // fast WAV).
@@ -294,6 +299,7 @@ export default function ProcessScreen() {
         denoisedPcmFile = cachedDenoise;
         setProgressText("Reusing denoised audio...");
       } else {
+        denoisedPcmIsFloat = true;
         setProgressText("Optimizing AI model...");
         const engine = await getEngine(selectedModelId);
         const model = getModel(selectedModelId);
@@ -313,7 +319,10 @@ export default function ProcessScreen() {
         // lines up with the source instead of drifting ahead of the video.
         const alignmentDelay = engine.alignmentDelaySamples;
 
-        denoisedPcmFile = new fs.File(fs.Paths.cache, stagePcmPath("stage_dn"));
+        denoisedPcmFile = new fs.File(
+          fs.Paths.cache,
+          stagePcmPath("stage_dn").replace(".pcm", ".f32"),
+        );
 
         // Recurrent models need real input silence to absorb their delay;
         // a streaming STFT carries its own leading zeros in the output.
@@ -361,7 +370,7 @@ export default function ProcessScreen() {
             }
 
             if (finalOutputChunk.length > 0) {
-              await writePCMChunk(denoisedPcmFile, finalOutputChunk, !firstWrite);
+              await writeFloatPCMChunk(denoisedPcmFile, finalOutputChunk, !firstWrite);
               firstWrite = false;
             }
 
@@ -393,32 +402,61 @@ export default function ProcessScreen() {
           finalFrame = finalFrame.subarray(skip);
         }
         if (finalFrame.length > 0) {
-          await writePCMChunk(denoisedPcmFile, finalFrame, !firstWrite);
+          await writeFloatPCMChunk(denoisedPcmFile, finalFrame, !firstWrite);
         }
 
-        // The flush may emit a few samples more or fewer than the source had.
-        // Force sample-exact length so the audio timeline matches the decoded
-        // source — and therefore the video — instead of starting late.
-        await alignPCMToSampleCount(denoisedPcmFile, expectedSamplesAtModelRate);
+        // Startup latency has already been removed above. Keep the stream head
+        // intact, trim any surplus from the tail, or pad a short tail with silence.
+        // This preserves the source timeline instead of shifting all audio earlier.
+        await alignFloatPCMToSampleCount(denoisedPcmFile, expectedSamplesAtModelRate);
 
         void model;
 
-        try {
-          await storeDenoisedPCM(denoiseKey, denoisedPcmFile);
-        } catch (err) {
-          console.warn("Failed to store denoised PCM cache:", err);
-        }
       }
 
       setEta(null);
       setProgressText("Finalizing media...");
 
       const originalBase = filename.split(".").slice(0, -1).join(".");
-      const wavResult = await PCMtoWav(
-        denoisedPcmFile,
-        denoisedRate,
-        effectiveSilenceTrim,
+      let pcmFileForWav = denoisedPcmFile;
+      const pcm16File = new fs.File(
+        fs.Paths.cache,
+        "denoised_pcm16_" + Date.now() + ".pcm",
       );
+      let wavResult: Awaited<ReturnType<typeof PCMtoWav>>;
+      try {
+        if (denoisedPcmIsFloat) {
+          // Keep Float32 data only during processing, then preserve the safe,
+          // globally peak-adjusted 16-bit result in the reusable denoise cache.
+          await convertFloatPCMToInt16PCM(denoisedPcmFile, pcm16File, -2.0);
+          pcmFileForWav = pcm16File;
+          try {
+            await storeDenoisedPCM(denoiseKey, pcm16File);
+          } catch (err) {
+            console.warn("Failed to store peak-safe denoised PCM cache:", err);
+          }
+        }
+        wavResult = await PCMtoWav(
+          pcmFileForWav,
+          denoisedRate,
+          effectiveSilenceTrim,
+        );
+      } finally {
+        if (pcm16File.exists) {
+          try {
+            pcm16File.delete();
+          } catch (err) {
+            console.warn("Failed to delete temporary 16-bit PCM:", err);
+          }
+        }
+        if (denoisedPcmIsFloat && denoisedPcmFile.exists) {
+          try {
+            denoisedPcmFile.delete();
+          } catch (err) {
+            console.warn("Failed to delete temporary Float32 PCM:", err);
+          }
+        }
+      }
       let outputFile: fs.File;
       if (isFileTypeVideo) {
         // Mux against the cache temp WAV, then discard it — only the final MP4
@@ -430,7 +468,7 @@ export default function ProcessScreen() {
           startUs: wavResult.trimStartUs,
           endUs: wavResult.trimEndUs,
           trimmed: wavResult.trimmed,
-        });
+        }, sourceAudioOffsetUs);
         try {
           if (wavResult.file.exists) wavResult.file.delete();
         } catch (err) {

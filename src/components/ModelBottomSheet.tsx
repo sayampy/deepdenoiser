@@ -40,6 +40,19 @@ export interface ModelBottomSheetProps {
   requiredSampleRate?: number;
 }
 
+const SPEED_LABELS: Record<ModelDescriptor["cost"], string> = {
+  fastest: "Fastest",
+  fast: "Fast",
+  balanced: "Balanced",
+  slow: "Slow",
+  slowest: "Slowest",
+};
+
+const CAPABILITY_LABELS: Record<ModelDescriptor["purpose"], string> = {
+  speech: "Speech-focused",
+  general: "General-purpose",
+};
+
 type RowState =
   | { kind: "checking" }
   | { kind: "installed"; bytes: number }
@@ -114,6 +127,9 @@ export default function ModelBottomSheet({
   };
 
   const handleStartDownload = async (id: ModelId) => {
+    // Only one model download may run at a time. A single abort ref cannot
+    // safely manage concurrent downloads.
+    if (downloadAbortRef.current) return;
     const controller = new AbortController();
     downloadAbortRef.current = controller;
     setRows((prev) => ({ ...prev, [id]: { kind: "downloading", fraction: 0 } }));
@@ -163,6 +179,9 @@ export default function ModelBottomSheet({
 
   const handleImportFile = async () => {
     try {
+      if (downloadAbortRef.current) {
+        throw new Error("Cancel the active download before importing another model.");
+      }
       const picked = await DocumentPicker.getDocumentAsync({
         type: "*/*",
         copyToCacheDirectory: true,
@@ -171,10 +190,23 @@ export default function ModelBottomSheet({
       if (picked.canceled || !picked.assets?.length) return;
 
       const file = picked.assets[0];
-      // Choose target model based on file name or prompt
-      // GTCRN is the only downloadable model; a manually picked artifact is
-      // always imported as that model (it is verified by bytes + SHA-256).
-      const targetId: ModelId = "gtcrn";
+      // Select the matching registry entry from the artifact name. Importing
+      // every file as GTCRN made DPDFNet imports fail the size/hash check.
+      const artifactName = file.name.toLowerCase();
+      let targetId: ModelId;
+      if (/dpdfnet[-_]?2/.test(artifactName)) {
+        targetId = "dpdfnet2";
+      } else if (/dpdfnet[-_]?4/.test(artifactName)) {
+        targetId = "dpdfnet4";
+      } else if (/dpdfnet[-_]?8/.test(artifactName)) {
+        targetId = "dpdfnet8";
+      } else if (artifactName.includes("gtcrn")) {
+        targetId = "gtcrn";
+      } else {
+        throw new Error(
+          "File name must identify a supported model: dpdfnet2, dpdfnet4, dpdfnet8, or gtcrn.",
+        );
+      }
 
       setRows((prev) => ({ ...prev, [targetId]: { kind: "downloading", fraction: 0 } }));
       await importModelFile(targetId, file.uri);
@@ -184,6 +216,10 @@ export default function ModelBottomSheet({
       await refreshState();
     }
   };
+
+  const anyDownloadActive = Object.values(rows).some(
+    (row) => row?.kind === "downloading",
+  );
 
   return (
     <Modal
@@ -297,8 +333,17 @@ export default function ModelBottomSheet({
 
                     <View style={styles.badgePill}>
                       <Feather name="zap" size={12} color={COLORS.subtext} />
+                      <Text style={styles.badgeText}>{SPEED_LABELS[model.cost]}</Text>
+                    </View>
+
+                    <View style={styles.badgePill}>
+                      <Feather
+                        name={model.purpose === "speech" ? "mic" : "sliders"}
+                        size={12}
+                        color={COLORS.subtext}
+                      />
                       <Text style={styles.badgeText}>
-                        {model.cost === "fast" ? "Fastest" : "Deep SE"}
+                        {CAPABILITY_LABELS[model.purpose]}
                       </Text>
                     </View>
 
@@ -376,6 +421,7 @@ export default function ModelBottomSheet({
                       <TouchableOpacity
                         style={styles.downloadBtn}
                         onPress={() => handleStartDownload(id)}
+                        disabled={anyDownloadActive}
                       >
                         <Feather name="download-cloud" size={16} color={COLORS.background} />
                         <Text style={styles.downloadBtnText}>
@@ -390,12 +436,19 @@ export default function ModelBottomSheet({
 
             {/* Dev / Advanced Import Action */}
             <View style={styles.bottomImportSection}>
-              <TouchableOpacity style={styles.importBtn} onPress={handleImportFile}>
+              <TouchableOpacity
+                style={styles.importBtn}
+                onPress={handleImportFile}
+                disabled={anyDownloadActive}
+              >
                 <Feather name="folder-plus" size={16} color={COLORS.subtext} />
-                <Text style={styles.importBtnText}>Import .ort file from storage</Text>
+                <Text style={styles.importBtnText}>Import model file (.ort / .onnx)</Text>
               </TouchableOpacity>
               <Text style={styles.privacyNote}>
-                All models run 100% locally on your device CPU. No audio is ever uploaded.
+                Speed tiers are relative estimates. Actual performance depends on your device.
+              </Text>
+              <Text style={styles.privacyNote}>
+                All models run locally on your device. No audio is uploaded.
               </Text>
             </View>
           </ScrollView>

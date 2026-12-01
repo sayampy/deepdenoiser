@@ -20,6 +20,7 @@ export class DeepFilterNet {
         attenLimDb: Tensor;
         inputFrameData: Float32Array;
         inputFrame: Tensor;
+        feeds: Record<string, Tensor>;
     } | null = null;
 
     constructor() {
@@ -65,7 +66,20 @@ export class DeepFilterNet {
                 interOpNumThreads: 1, // Serial recurrent graph
                 intraOpNumThreads: preferredIntraOpThreads(),
             };
-            this.session = await InferenceSession.create(modelPath, options);
+            try {
+                this.session = await InferenceSession.create(modelPath, options);
+            } catch (xnnpackError) {
+                // Some devices ship an ORT build without a compatible XNNPACK
+                // kernel. Keep the model usable through the portable CPU EP.
+                console.warn(
+                    "DeepFilterNet XNNPACK initialisation failed; retrying with CPU EP.",
+                    xnnpackError,
+                );
+                this.session = await InferenceSession.create(modelPath, {
+                    ...options,
+                    executionProviders: ["cpu"],
+                });
+            }
         } catch (e) {
             console.error(`Failed to load model: ${e}`);
             throw e;
@@ -76,12 +90,25 @@ export class DeepFilterNet {
         const { states, stateBuffers, attenLimDb } = this.initStates(attenLimDbValue);
         const inputFrameData = new Float32Array(this.hopSize);
         const inputFrame = new Tensor("float32", inputFrameData, [this.hopSize]);
+        const feeds: Record<string, Tensor> = { input_frame: inputFrame };
+        if (this.inputNames.includes("atten_lim_db")) {
+            feeds["atten_lim_db"] = attenLimDb;
+        }
+        if (this.hasSingleStateTensor) {
+            feeds["states"] = states as Tensor;
+        } else {
+            const stateTensors = states as Tensor[];
+            for (let j = 0; j < stateTensors.length; j++) {
+                feeds[this.stateInputNames[j]] = stateTensors[j];
+            }
+        }
         this.streamStates = {
             states,
             stateBuffers,
             attenLimDb,
             inputFrameData,
             inputFrame,
+            feeds,
         };
     }
 
@@ -93,27 +120,9 @@ export class DeepFilterNet {
         if (!this.session) throw new Error("Session not initialized");
         if (!this.streamStates) throw new Error("Streaming not setup. Call setupStreaming() first.");
 
-        const { states, stateBuffers, attenLimDb, inputFrameData, inputFrame } = this.streamStates;
+        const { stateBuffers, inputFrameData, feeds } = this.streamStates;
 
         inputFrameData.set(frame);
-
-        const feeds: Record<string, Tensor> = {
-            input_frame: inputFrame
-        };
-
-        if (this.inputNames.includes("atten_lim_db")) {
-            feeds["atten_lim_db"] = attenLimDb;
-        }
-
-        if (this.hasSingleStateTensor) {
-            feeds["states"] = states as Tensor;
-        } else {
-            const stateTensors = states as Tensor[];
-            for (let j = 0; j < stateTensors.length; j++) {
-                feeds[this.stateInputNames[j]] = stateTensors[j];
-            }
-        }
-
         const results = await this.session.run(feeds);
 
         // Copy output state data back into the pre-allocated state tensors
@@ -237,13 +246,25 @@ export class DeepFilterNet {
 
         // Prepare resources for all feeds
         const feedStates = audioFeeds.map(() => {
-            const { states, attenLimDb } = this.initStates(attenLimDbValue);
+            const { states, stateBuffers, attenLimDb } = this.initStates(attenLimDbValue);
             const inputFrameData = new Float32Array(this.hopSize);
             const inputFrame = new Tensor("float32", inputFrameData, [this.hopSize]);
             const paddedAudio = new Float32Array(paddedLen);
+            const feeds: Record<string, Tensor> = { input_frame: inputFrame };
+            if (this.inputNames.includes("atten_lim_db")) {
+                feeds["atten_lim_db"] = attenLimDb;
+            }
+            if (this.hasSingleStateTensor) {
+                feeds["states"] = states as Tensor;
+            } else {
+                const stateTensors = states as Tensor[];
+                for (let j = 0; j < stateTensors.length; j++) {
+                    feeds[this.stateInputNames[j]] = stateTensors[j];
+                }
+            }
             return {
-                states,
-                attenLimDb,
+                stateBuffers,
+                feeds,
                 inputFrameData,
                 inputFrame,
                 paddedAudio,
@@ -264,39 +285,17 @@ export class DeepFilterNet {
             const inferencePromises = feedStates.map(async (f) => {
                 f.inputFrameData.set(f.paddedAudio.subarray(start, start + this.hopSize));
 
-                const feeds: Record<string, Tensor> = {
-                    input_frame: f.inputFrame
-                };
-
-                if (this.inputNames.includes("atten_lim_db")) {
-                    feeds["atten_lim_db"] = f.attenLimDb;
-                }
-
-                if (this.hasSingleStateTensor) {
-                    feeds["states"] = f.states as Tensor;
-                } else {
-                    const stateTensors = f.states as Tensor[];
-                    for (let j = 0; j < stateTensors.length; j++) {
-                        feeds[this.stateInputNames[j]] = stateTensors[j];
-                    }
-                }
-
-                const results = await this.session!.run(feeds);
+                const results = await this.session!.run(f.feeds);
 
                 const outFrameRaw = results[this.outputNames[0]].data as Float32Array;
                 f.enhancedAudio.set(outFrameRaw, start);
 
-                if (this.hasSingleStateTensor) {
-                    const nextStateRaw = results[this.outputNames[1]].data as Float32Array;
-                    f.states = new Tensor("float32", nextStateRaw, this.statesShape);
-                } else {
-                    const newStates: Tensor[] = [];
-                    for (let j = 0; j < this.stateInputNames.length; j++) {
-                        const nextMultiStateRaw = results[this.outputNames[j + 1]].data as Float32Array;
-                        const originalShape = (f.states as Tensor[])[j].dims;
-                        newStates.push(new Tensor("float32", nextMultiStateRaw, originalShape));
-                    }
-                    f.states = newStates;
+                // Reuse the original state tensors. Only copy the native ORT
+                // outputs into their backing buffers; rebuilding Tensor objects
+                // here caused per-hop allocation and garbage-collection churn.
+                for (let j = 0; j < this.stateInputNames.length; j++) {
+                    const nextStateRaw = results[this.outputNames[j + 1]].data as Float32Array;
+                    f.stateBuffers[j].set(nextStateRaw);
                 }
             });
 

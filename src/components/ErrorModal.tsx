@@ -42,6 +42,15 @@ export default function ErrorModal({ visible, error, onClose }: ErrorModalProps)
     const msg = err.message.toLowerCase();
     const stack = err.stack?.toLowerCase() || "";
 
+    if ((err.cause as string | undefined) === "unsupported-format") {
+      return {
+        title: "Unsupported File",
+        description: err.message,
+        icon: "file",
+        template: "media_decoding.yml",
+      };
+    }
+
     if (msg.includes("out of memory") || msg.includes("allocation failed") || stack.includes("outofmemory")) {
       return {
         title: "Out of Memory",

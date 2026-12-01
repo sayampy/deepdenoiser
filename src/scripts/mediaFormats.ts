@@ -51,6 +51,22 @@ const MIME_BY_EXTENSION: Record<string, string> = {
   avi: "video/x-msvideo",
 };
 
+/**
+ * MIME allow-list handed to the system picker as a *hint*.
+ *
+ * Android's SAF applies this loosely: some providers ignore it entirely and
+ * some report generic `application/octet-stream` for valid media, so the
+ * picker must never be treated as the actual gate — `isSupportedMediaFile`
+ * still validates the chosen file by extension.
+ */
+export const SUPPORTED_PICKER_MIME_TYPES: string[] = [
+  "audio/*",
+  "video/*",
+  "application/ogg",
+  "application/x-matroska",
+  "application/octet-stream",
+];
+
 /** Lower-case extension without the dot. */
 export function extensionOf(name: string): string {
   return name.toLowerCase().split(".").pop()?.trim() ?? "";

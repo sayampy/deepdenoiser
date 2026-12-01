@@ -54,3 +54,49 @@ export function applyStrength(
   for (let i = n; i < wet.length; i++) out[i] = wet[i];
   return out;
 }
+
+/**
+ * Blend an aligned dry buffer into an existing wet buffer without allocating
+ * another Float32Array. The wet buffer is overwritten and remains the result.
+ */
+export function mixAlignedInPlace(
+  wet: Float32Array,
+  dry: Float32Array,
+  mix: number,
+  wetOffset = 0,
+  dryOffset = 0,
+  length = wet.length - wetOffset,
+): Float32Array {
+  if (mix >= 1 || length <= 0) return wet;
+  const count = Math.min(length, dry.length - dryOffset);
+  const end = wetOffset + count;
+
+  if (mix <= 0) {
+    for (let i = 0; i < count; i++) wet[wetOffset + i] = dry[dryOffset + i];
+  } else {
+    const dryWeight = 1 - mix;
+    for (let i = wetOffset, j = dryOffset; i < end; i++, j++) {
+      wet[i] = wet[i] * mix + dry[j] * dryWeight;
+    }
+  }
+  return wet;
+}
+
+/**
+ * Blend a delayed dry signal into wet in place. Samples before the delay are
+ * silence, matching the model output's algorithmic latency.
+ */
+export function mixDelayedInPlace(
+  wet: Float32Array,
+  source: Float32Array,
+  delay: number,
+  mix: number,
+): Float32Array {
+  if (mix >= 1 || delay <= 0) return wet;
+  const dryWeight = 1 - mix;
+  for (let i = 0; i < wet.length; i++) {
+    const dry = i >= delay ? source[i - delay] : 0;
+    wet[i] = mix <= 0 ? dry : wet[i] * mix + dry * dryWeight;
+  }
+  return wet;
+}

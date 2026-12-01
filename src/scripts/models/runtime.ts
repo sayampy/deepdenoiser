@@ -3,7 +3,7 @@
  *
  * One entry point for "denoise this PCM buffer with the selected model",
  * regardless of whether the underlying network is DeepFilterNet's recurrent
- * frame model or GTCRN's streaming STFT model.
+ * frame model, GTCRN's cached STFT model, or DPDFNet's recurrent STFT model.
  *
  * Sessions are cached per model id because each `InferenceSession` holds
  * native resources; creating one per run leaked sessions until the app ran
@@ -14,9 +14,10 @@
 
 import { DeepFilterNet } from "../Denoiser";
 import { GtcrnAdapter } from "./gtcrn";
+import { DpdfnetAdapter } from "./dpdfnet";
 import { MODELS, type ModelDescriptor, type ModelId } from "./registry";
 import { getInstallState, migrateBundledModel } from "./storage";
-import { applyStrength, strengthToMix } from "./strength";
+import { mixDelayedInPlace, strengthToMix } from "./strength";
 
 export interface DenoiseOptions {
   /**
@@ -148,6 +149,11 @@ export function getEngine(id: ModelId): Promise<DenoiseEngine> {
       await adapter.load(modelPath);
       return adapter;
     }
+    if (model.family === "dpdfnet") {
+      const adapter = new DpdfnetAdapter(model);
+      await adapter.load(modelPath);
+      return adapter;
+    }
 
     throw new Error(`No runtime adapter for model family: ${model.family}`);
   })();
@@ -158,14 +164,6 @@ export function getEngine(id: ModelId): Promise<DenoiseEngine> {
     if (engines.get(id) === created) engines.delete(id);
   });
   return created;
-}
-
-/** Prepend silence so index i corresponds to input sample i - delay. */
-function delaySignal(signal: Float32Array, delay: number): Float32Array {
-  if (delay <= 0) return signal;
-  const out = new Float32Array(signal.length);
-  if (signal.length > delay) out.set(signal.subarray(0, signal.length - delay), delay);
-  return out;
 }
 
 class DeepFilterNetEngine implements DenoiseEngine {
@@ -216,11 +214,15 @@ class DeepFilterNetEngine implements DenoiseEngine {
       await this.net.processFrame(frame, out, i * hop);
       if (i % 64 === 0) options.onProgress?.(i / frames);
     }
-    // The model imposes a fixed delay, so the matching dry signal is the input
-    // shifted by the same amount; the caller trims the head afterwards.
-    const delayed = delaySignal(pcm.subarray(0, consumed), this.alignmentDelaySamples);
-    const mixed = applyStrength(out, delayed, strengthToMix(options.strength ?? 100));
-    return { pcm: mixed, rest: pcm.slice(consumed) };
+    // Mix the delayed dry signal into the output buffer itself. This avoids
+    // allocating a second full chunk for the dry signal and a third for the mix.
+    mixDelayedInPlace(
+      out,
+      pcm.subarray(0, consumed),
+      this.alignmentDelaySamples,
+      strengthToMix(options.strength ?? 100),
+    );
+    return { pcm: out, rest: pcm.slice(consumed) };
   }
 
   async denoiseFinal(
@@ -236,10 +238,14 @@ class DeepFilterNetEngine implements DenoiseEngine {
     this.ensureStreaming();
     const out = new Float32Array(hop);
     await this.net.processFrame(padded, out, 0);
-    const delayed = delaySignal(padded, this.alignmentDelaySamples);
-    const mixed = applyStrength(out, delayed, strengthToMix(options.strength ?? 100));
+    mixDelayedInPlace(
+      out,
+      padded,
+      this.alignmentDelaySamples,
+      strengthToMix(options.strength ?? 100),
+    );
     return {
-      pcm: mixed.subarray(0, rest.length).slice(),
+      pcm: out.subarray(0, rest.length).slice(),
       rest: new Float32Array(0),
     };
   }

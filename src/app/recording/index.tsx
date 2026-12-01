@@ -9,7 +9,13 @@ import SilenceTrimSettingsBlock from "@/src/components/silenceTrimSettings";
 import * as theme from "@/src/constants/theme";
 import { useTheme } from "@/src/context/ThemeContext";
 import { trackAppEvent } from "@/src/scripts/analytics";
-import { PCMtoWav, resample, writePCMChunk } from "@/src/scripts/formatHandler";
+import {
+  convertFloatPCMToInt16PCM,
+  PCMtoWav,
+  resample,
+  writeFloatPCMChunk,
+  writePCMChunk,
+} from "@/src/scripts/formatHandler";
 import { DEFAULT_MODEL_ID, type ModelId, MODELS } from "@/src/scripts/models/registry";
 import { getEngine, type StreamStep } from "@/src/scripts/models/runtime";
 import ModelSelector from "@/src/components/ModelSelector";
@@ -167,6 +173,55 @@ function trimAlignmentPadding(
   };
 }
 
+interface FloatChunkQueue {
+  chunks: Float32Array[];
+  headOffset: number;
+  length: number;
+}
+
+function createFloatChunkQueue(): FloatChunkQueue {
+  return { chunks: [], headOffset: 0, length: 0 };
+}
+
+function enqueueFloatChunk(queue: FloatChunkQueue, chunk: Float32Array): void {
+  if (chunk.length === 0) return;
+  queue.chunks.push(chunk);
+  queue.length += chunk.length;
+}
+
+/** Write queued samples without concatenating or shifting buffers. */
+async function writeQueuedSamples(
+  file: fs.File,
+  queue: FloatChunkQueue,
+  count: number,
+): Promise<number> {
+  let remaining = Math.min(Math.max(0, count), queue.length);
+  const total = remaining;
+  while (remaining > 0) {
+    const head = queue.chunks[0];
+    if (!head) {
+      queue.length = 0;
+      queue.headOffset = 0;
+      break;
+    }
+    const available = head.length - queue.headOffset;
+    const take = Math.min(available, remaining);
+    await writeFloatPCMChunk(
+      file,
+      head.subarray(queue.headOffset, queue.headOffset + take),
+      true,
+    );
+    queue.headOffset += take;
+    queue.length -= take;
+    remaining -= take;
+    if (queue.headOffset === head.length) {
+      queue.chunks.shift();
+      queue.headOffset = 0;
+    }
+  }
+  return total - remaining;
+}
+
 export default function RecordingScreen() {
   const router = useRouter();
   const {
@@ -189,7 +244,8 @@ export default function RecordingScreen() {
   const { isDark } = useTheme();
   const styles = useStyles(makeStyles);
 
-  const [denoiserReady, setDenoiserReady] = useState(false);
+  const [modelPreferenceLoaded, setModelPreferenceLoaded] = useState(false);
+  const [readyModelId, setReadyModelId] = useState<ModelId | null>(null);
 
   // We use refs for files to ensure the callback has immediate access to them
   // without waiting for a re-render or being trapped in a stale closure.
@@ -212,6 +268,7 @@ export default function RecordingScreen() {
   const [silenceTrim, setSilenceTrim] =
     useState<SilenceTrimSettings>(DEFAULT_SILENCE_TRIM);
   const [selectedModelId, setSelectedModelId] = useState<ModelId>(DEFAULT_MODEL_ID);
+  const denoiserReady = readyModelId === selectedModelId;
   const [micPickerVisible, setMicPickerVisible] = useState(false);
   /**
    * Authoritative source for the picker UI. The library's getCurrentDevice()
@@ -249,7 +306,7 @@ export default function RecordingScreen() {
   const engineRef = useRef<RecordingEngine | null>(null);
   const audioBufferRef = useRef<Float32Array>(new Float32Array(0));
   /** Denoised samples produced but not yet written (chunked models lag input). */
-  const outputQueueRef = useRef<Float32Array>(new Float32Array(0));
+  const outputQueueRef = useRef<FloatChunkQueue>(createFloatChunkQueue());
   /** Running sample counts for the original and denoised staged PCM files. */
   const inputSamplesWrittenRef = useRef(0);
   const denSamplesWrittenRef = useRef(0);
@@ -293,10 +350,8 @@ export default function RecordingScreen() {
     const queued = outputQueueRef.current;
     const owed = inputSamplesWritten - denSamplesWrittenRef.current;
     if (queued.length === 0 || owed <= 0) return;
-    const count = Math.min(queued.length, owed);
-    await writePCMChunk(file, queued.subarray(0, count), true);
-    denSamplesWrittenRef.current += count;
-    outputQueueRef.current = queued.subarray(count).slice();
+    const written = await writeQueuedSamples(file, queued, owed);
+    denSamplesWrittenRef.current += written;
   };
 
   useEffect(() => {
@@ -381,58 +436,56 @@ export default function RecordingScreen() {
     }
   }, [isPaused, durationMs]);
 
-  // Reload the engine whenever the user picks a different model, so the next
-  // recording uses it without needing a screen remount.
+  // Wait for the saved model preference before loading any model. Loading
+  // the default model first and then the saved model briefly held two native
+  // ONNX sessions at once on startup.
   useEffect(() => {
-    if (isRecording || isFinalizing) return;
+    if (!modelPreferenceLoaded || isRecording || isFinalizing) return;
     let cancelled = false;
     void (async () => {
       try {
         const engine = await getEngine(selectedModelId);
         if (cancelled) return;
         engineRef.current = engine;
-        setDenoiserReady(true);
+        setReadyModelId(selectedModelId);
       } catch (err) {
         if (cancelled) return;
-        setDenoiserReady(false);
+        setReadyModelId(null);
         console.error("Failed to load selected model:", err);
+        setError(err instanceof Error ? err : new Error(String(err)));
+        setIsErrorModalVisible(true);
       }
     })();
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- engine reload only follows the selection
-  }, [selectedModelId]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- follow saved selection and preference readiness
+  }, [selectedModelId, modelPreferenceLoaded]);
 
   useEffect(() => {
-    const initEngine = async () => {
+    let cancelled = false;
+    void (async () => {
       try {
         const settings = await getSettings();
+        if (cancelled) return;
         const stored = settings.selectedModel;
         // Fall back to the bundled model only when the stored id is unknown.
-        // Non-48 kHz models are supported: the stream is resampled around the
-        // engine and back to the recorder rate before it is written.
         const modelId: ModelId =
           stored in MODELS ? (stored as ModelId) : DEFAULT_MODEL_ID;
         setSelectedModelId(modelId);
-        const engine = await getEngine(modelId);
-        engineRef.current = engine;
-        setDenoiserReady(true);
       } catch (err) {
-        console.error("Failed to init denoiser:", err);
-        setError(err instanceof Error ? err : new Error(String(err)));
-        setIsErrorModalVisible(true);
+        // A settings read failure should not block the bundled default model.
+        console.warn("Could not read the saved model selection:", err);
+      } finally {
+        if (!cancelled) setModelPreferenceLoaded(true);
       }
-    };
-    initEngine();
+    })();
 
     return () => {
+      cancelled = true;
       // Stop any in-flight recording when leaving the screen. Nothing is
       // released here: the engine is cached process-wide so the next screen
-      // reuses the loaded session, and each new recording resets the stream
-      // state itself. isStoppingRef must be set so late stream events are
-      // dropped instead of appending to the processing queue after the screen
-      // is gone.
+      // reuses the loaded session, and each new recording resets stream state.
       isStoppingRef.current = true;
       if (isRecordingRef.current) {
         stopAudioRecording()
@@ -442,7 +495,7 @@ export default function RecordingScreen() {
           );
       }
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only: stop on unmount
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- mount-only: restore settings and stop on unmount
   }, []);
 
   useEffect(() => {
@@ -516,7 +569,7 @@ export default function RecordingScreen() {
             // Combine with previous leftovers. The engine consumes whole model
             // chunks of its own size and hands the unconsumed tail back as
             // `rest`, so no frame arithmetic is needed here.
-            const combined = new Float32Array(
+            let combined = new Float32Array(
               audioBufferRef.current.length + float32Data.length,
             );
             combined.set(audioBufferRef.current);
@@ -539,10 +592,29 @@ export default function RecordingScreen() {
                 // state corresponds to audio seconds behind the current chunk.
                 // Reset it so denoising resumes from a clean state instead of
                 // a stale one.
+                let streamInput = audioBufferRef.current;
                 if (wasPassthroughRef.current) {
                   resetStreamIfSupported(engine);
+
+                  // A reset model has startup latency again. Re-prime it just
+                  // like a fresh recording, while preserving the unconsumed
+                  // source samples carried across the passthrough interval.
+                  const prefixModel =
+                    engine.alignmentPrefixSamples ?? engine.alignmentDelaySamples;
+                  const prefixSamples = Math.round(
+                    (prefixModel * SAMPLE_RATE) / engine.sampleRate,
+                  );
+                  if (prefixSamples > 0) {
+                    const reprime = new Float32Array(prefixSamples + combined.length);
+                    reprime.set(combined, prefixSamples);
+                    combined = reprime;
+                    streamInput = reprime.subarray(
+                      0,
+                      prefixSamples + audioBufferRef.current.length,
+                    );
+                  }
+                  outputPaddingRemainingRef.current = engine.alignmentDelaySamples;
                 }
-                const streamInput = audioBufferRef.current;
                 const engineRate = engine.sampleRate;
                 // The recorder always captures at 48 kHz. Models at other rates
                 // (e.g. GTCRN 16K) are fed resampled audio and their
@@ -581,11 +653,7 @@ export default function RecordingScreen() {
               // original file has grown. This absorbs the small startup lag of
               // overlapping chunk models without drifting the two files.
               if (output.length > 0) {
-                const queued = outputQueueRef.current;
-                const merged = new Float32Array(queued.length + output.length);
-                merged.set(queued);
-                merged.set(output, queued.length);
-                outputQueueRef.current = merged;
+                enqueueFloatChunk(outputQueueRef.current, output);
               }
               await flushDenoisedOutput(denFile, inputSamplesWrittenRef.current);
 
@@ -650,7 +718,7 @@ export default function RecordingScreen() {
       // Initialize files
       const timestamp = Date.now();
       const origPcm = new fs.File(fs.Paths.cache, `orig_${timestamp}.pcm`);
-      const denPcm = new fs.File(fs.Paths.cache, `den_${timestamp}.pcm`);
+      const denPcm = new fs.File(fs.Paths.cache, `den_${timestamp}.f32`);
 
       await origPcm.create();
       await denPcm.create();
@@ -665,7 +733,7 @@ export default function RecordingScreen() {
       wasPassthroughRef.current = false;
       inputSamplesWrittenRef.current = 0;
       denSamplesWrittenRef.current = 0;
-      outputQueueRef.current = new Float32Array(0);
+      outputQueueRef.current = createFloatChunkQueue();
 
       // Reset denoiser states for new recording
       const engine = engineRef.current;
@@ -767,11 +835,7 @@ export default function RecordingScreen() {
             engineRate === SAMPLE_RATE
               ? pcm
               : resample(pcm, engineRate, SAMPLE_RATE);
-          const queued = outputQueueRef.current;
-          const merged = new Float32Array(queued.length + finalPcm.length);
-          merged.set(queued);
-          merged.set(finalPcm, queued.length);
-          outputQueueRef.current = merged;
+          enqueueFloatChunk(outputQueueRef.current, finalPcm);
           audioBufferRef.current = new Float32Array(0);
         }
         // Flush everything the chunked model produced, then pad any residual
@@ -779,13 +843,17 @@ export default function RecordingScreen() {
         await flushDenoisedOutput(denPcm, inputSamplesWrittenRef.current);
         const pendingOutput = outputQueueRef.current;
         if (pendingOutput.length > 0) {
-          await writePCMChunk(denPcm, pendingOutput, true);
-          denSamplesWrittenRef.current += pendingOutput.length;
-          outputQueueRef.current = new Float32Array(0);
+          const written = await writeQueuedSamples(
+            denPcm,
+            pendingOutput,
+            pendingOutput.length,
+          );
+          denSamplesWrittenRef.current += written;
+          outputQueueRef.current = createFloatChunkQueue();
         }
         const shortBy = inputSamplesWrittenRef.current - denSamplesWrittenRef.current;
         if (shortBy > 0) {
-          await writePCMChunk(denPcm, new Float32Array(shortBy), true);
+          await writeFloatPCMChunk(denPcm, new Float32Array(shortBy), true);
           denSamplesWrittenRef.current += shortBy;
         }
 
@@ -810,13 +878,12 @@ export default function RecordingScreen() {
           }
         }
 
-        // Both staged files are 16-bit mono PCM (2 bytes per sample — see
-        // writePCMChunk), so their byte counts are directly comparable. A
-        // divergence means some chunks reached only one file; wrapping those
-        // as WAVs would silently produce drifting original/denoised audio.
+        // Original PCM is 16-bit (2 bytes/sample); denoised staging is Float32
+        // (4 bytes/sample) so peaks survive until the whole recording is analyzed.
+        // Compare sample counts rather than raw byte lengths.
         const origBytes = origPcm.size ?? 0;
         const denBytes = denPcm.size ?? 0;
-        const sampleDelta = Math.abs(origBytes - denBytes) / 2;
+        const sampleDelta = Math.abs(origBytes / 2 - denBytes / 4);
         if (sampleDelta > MAX_PCM_SAMPLE_DELTA) {
           throw new Error(
             `Original and denoised audio lengths diverged by ${sampleDelta.toFixed(0)} samples ` +
@@ -833,11 +900,31 @@ export default function RecordingScreen() {
         // recording has been denoised and the queue fully drained. It never
         // runs during recording, and only when the user explicitly enabled it
         // (the toggle-off case must be honored, so disabled => no trim map).
-        const denWavResult = await PCMtoWav(
-          denPcm,
-          SAMPLE_RATE,
-          silenceTrim.enabled ? silenceTrim : undefined,
-        );
+        const denPcm16 = new fs.File(fs.Paths.cache, `den16_${timestamp}.pcm`);
+        let denWavResult: Awaited<ReturnType<typeof PCMtoWav>>;
+        try {
+          await convertFloatPCMToInt16PCM(denPcm, denPcm16, -2.0);
+          denWavResult = await PCMtoWav(
+            denPcm16,
+            SAMPLE_RATE,
+            silenceTrim.enabled ? silenceTrim : undefined,
+          );
+        } finally {
+          if (denPcm16.exists) {
+            try {
+              denPcm16.delete();
+            } catch (err) {
+              console.warn("Failed to delete temporary denoised PCM:", err);
+            }
+          }
+          if (denPcm.exists) {
+            try {
+              denPcm.delete();
+            } catch (err) {
+              console.warn("Failed to delete temporary Float32 recording:", err);
+            }
+          }
+        }
         const denWav = denWavResult.file;
 
         setFinalOriginalWav(origWav);
