@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="./assets/images/android-icon-background.png" alt="DeepDenoiser logo" width="120" />
+  <img src="./assets/images/icon.png" alt="DeepDenoiser logo" width="120" />
 </p>
 <h1 align="center">DeepDenoiser</h1>
 <p align="center">
