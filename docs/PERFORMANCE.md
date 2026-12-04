@@ -10,7 +10,7 @@ Current models:
   recording and for general broadband/white-noise removal on low-end devices.
 - **DeepFilterNet3** — 48 kHz recurrent speech model, bundled, 13 MB. Runs with
   `["xnnpack","cpu"]`, graph optimisation `all`, `interOpNumThreads: 1`, and
-  device-scaled `intraOpNumThreads` (1/2/4). `processFrame()` reuses its 12
+  device-scaled `intraOpNumThreads` (1/2, capped at 2). `processFrame()` reuses its 12
   named state tensors and writes into the caller's destination buffer. State now
   survives across stream calls (it used to be reset on every 5 s read and every
   100 ms recording chunk).
@@ -60,7 +60,7 @@ hurt the tiny graph far more than the large one.
 
 Changes made in `src/scripts/models/gtcrn.ts`:
 
-- `intraOpNumThreads: 1` for GTCRN (DeepFilterNet3 keeps the adaptive 1/2/4).
+- `intraOpNumThreads: 1` for GTCRN (DeepFilterNet3 keeps the adaptive 1/2).
 - Reuse a preallocated `mix` `Tensor` instead of allocating one per hop.
 - Reuse a single zero-filled hop buffer when flushing the final overlap-add.
 
@@ -75,7 +75,7 @@ file processing.
 
 | # | Idea | Expected gain | Effort / risk |
 |---|---|---|---|
-| 1 | Sweep device thread counts on real hardware (already adaptive at 1/2/4) | up to ~1.5x | Trivial. Watch thermal throttling; `extra` options are WASM/Node-only in ORT-RN. |
+| 1 | Sweep device thread counts on real hardware (already adaptive at 1/2) | up to ~1.5x | Trivial. Watch thermal throttling; `extra` options are WASM/Node-only in ORT-RN. |
 | 2 | Remove per-frame JSI/tensor churn in `runDenoiseLoop` | 5–20% on long files | Reuse preallocated tensors. `session.run()` per frame is unavoidable — IOBinding is unavailable. |
 | 3 | int8 quantisation of DF3 conv weights | ~2x smaller file, little/no CPU speed gain | Published DF3 INT8 RTF 0.018 vs 0.017 fp32; GRU blocks full quantisation. Would need version/hash + cache-key bumps. |
 | 4 | Low-lookahead DF2/DF3 `_ll` exports | latency 40 ms → ~10 ms | Requires new ONNX artifact; no speed change. |
