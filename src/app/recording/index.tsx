@@ -900,7 +900,13 @@ export default function RecordingScreen() {
         // recording has been denoised and the queue fully drained. It never
         // runs during recording, and only when the user explicitly enabled it
         // (the toggle-off case must be honored, so disabled => no trim map).
-        const denPcm16 = new fs.File(fs.Paths.cache, `den16_${timestamp}.pcm`);
+        // `timestamp` is local to startRecording, so create a fresh unique
+        // suffix here for the temporary 16-bit staging file.
+        const finalizeTimestamp = Date.now();
+        const denPcm16 = new fs.File(
+          fs.Paths.cache,
+          `den16_${finalizeTimestamp}.pcm`,
+        );
         let denWavResult: Awaited<ReturnType<typeof PCMtoWav>>;
         try {
           await convertFloatPCMToInt16PCM(denPcm, denPcm16, -2.0);
