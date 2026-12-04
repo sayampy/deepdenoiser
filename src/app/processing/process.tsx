@@ -78,6 +78,9 @@ import { useStyles } from "@/src/hooks/useStyles";
 // new mux cannot see, so both cache layers are re-namespaced once.
 const AV_SYNC_CACHE_TAG = ":avsync4-safe16-offset";
 
+// Keep PCM reads and model working buffers small on memory-constrained phones.
+const PCM_CHUNK_SECONDS = 2;
+
 export default function ProcessScreen() {
   const insets = useSafeAreaInsets();
   const router = useRouter();
@@ -252,7 +255,7 @@ export default function ProcessScreen() {
         let analyzedSamples = 0;
         await readPCMChunks(
           pcmFile,
-          1024 * 1024,
+          sampleRate * PCM_CHUNK_SECONDS,
           async (chunk, inputSamples) => {
             for (let i = 0; i < chunk.length; i++) {
               const val = chunk[i];
@@ -337,7 +340,7 @@ export default function ProcessScreen() {
         let firstWrite = true;
         let outputSamplesSkipped = 0;
         let gainPending = normalize.toggle;
-        const samplesPerChunk = sampleRate * 5; // 5s chunks for better responsiveness
+        const samplesPerChunk = sampleRate * PCM_CHUNK_SECONDS;
 
         await readPCMChunks(
           pcmFile,

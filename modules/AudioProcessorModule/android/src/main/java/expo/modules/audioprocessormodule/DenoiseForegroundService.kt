@@ -7,46 +7,105 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 
 /**
  * Keeps the process (and its JS thread) alive while a file is being denoised.
  *
- * ONNX runtime inference is driven from JS, so there is no headless worker for
- * this work. A foreground service of type "dataSync" with a partial wake lock
- * is the only reliable way to let a long denoise pass continue after the user
- * leaves the app.
+ * Audio inference is local media processing, not network/data synchronisation.
+ * Android 15+ therefore uses the mediaProcessing foreground-service type.
+ * Older Android versions use dataSync because mediaProcessing is not available
+ * before API 35.
  */
 class DenoiseForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
+    private var foregroundStarted = false
 
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        startForeground(NOTIFICATION_ID, buildNotification())
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!promoteToForeground(startId)) {
+            // A quota or platform restriction must not crash the hosting app.
+            // The denoise pass can still finish while the activity is visible.
+            return START_NOT_STICKY
+        }
+
+        acquireWakeLock()
+        // The service does not own a durable job. Restarting it after process
+        // death would only show a notification without restoring JS inference.
+        return START_NOT_STICKY
+    }
+
+    private fun promoteToForeground(startId: Int): Boolean {
+        if (foregroundStarted) return true
+
+        val serviceType = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM ->
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROCESSING
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            else -> 0
+        }
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, buildNotification(), serviceType)
+            } else {
+                startForeground(NOTIFICATION_ID, buildNotification())
+            }
+            foregroundStarted = true
+            true
+        } catch (error: SecurityException) {
+            Log.e(TAG, "Android denied the denoising foreground service.", error)
+            stopSelf(startId)
+            false
+        } catch (error: RuntimeException) {
+            // Includes ForegroundServiceStartNotAllowedException when Android
+            // has exhausted the app's time allowance for this service type.
+            Log.w(TAG, "Could not start the denoising foreground service.", error)
+            stopSelf(startId)
+            false
+        }
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
         val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         wakeLock = powerManager
             ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
             ?.apply { setReferenceCounted(false); acquire(WAKE_LOCK_TIMEOUT_MS) }
     }
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            startForeground(NOTIFICATION_ID, buildNotification())
-        }
-        return START_STICKY
+    override fun onTimeout(startId: Int, foregroundServiceType: Int) {
+        // Android 15+ calls this when the mediaProcessing quota is exhausted.
+        // Stop promptly instead of letting the service become an ANR.
+        Log.w(TAG, "Foreground-service time limit reached (type=$foregroundServiceType).")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        foregroundStarted = false
+        releaseWakeLock()
+        stopSelf(startId)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        releaseWakeLock()
+        foregroundStarted = false
+        super.onDestroy()
+    }
+
+    private fun releaseWakeLock() {
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         wakeLock = null
-        super.onDestroy()
     }
 
     private fun createChannel() {
@@ -86,6 +145,7 @@ class DenoiseForegroundService : Service() {
     }
 
     companion object {
+        private const val TAG = "DenoiseFgService"
         private const val CHANNEL_ID = "denoise_service"
         private const val NOTIFICATION_ID = 4101
         private const val WAKE_LOCK_TAG = "DeepDenoiser:Denoise"

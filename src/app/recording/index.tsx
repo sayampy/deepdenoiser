@@ -58,8 +58,8 @@ import { SafeAreaView } from "react-native-safe-area-context";
 import { useStyles } from "@/src/hooks/useStyles";
 
 const SAMPLE_RATE = 48000;
-/** Safety valve: max queued 100ms chunks (~9s) before falling back to raw PCM. */
-const MAX_QUEUED_CHUNKS = 90;
+/** Safety valve: max queued 100ms chunks (~4.5s) before falling back to raw PCM. */
+const MAX_QUEUED_CHUNKS = 45;
 /** Once in passthrough mode, stay there until the backlog drops below this. */
 const PASSTHROUGH_RESUME_AT = 30;
 /** Tiny sample-count mismatch still tolerated between the two staged PCM files. */

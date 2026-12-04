@@ -1,15 +1,13 @@
 /**
  * Shared ONNX Runtime thread settings.
  *
- * Too many intra-op threads on a phone costs more in scheduling and battery
- * than it saves, and is a common cause of thermal throttling during long
- * denoise passes. Match the thread count to the device instead of hardcoding
- * it: big cores get 4, modest devices get 2, small models stay at 2.
+ * Keep the worker pool compact on Android. More intra-op threads increase
+ * native scratch-buffer and thread-stack use during long recurrent inference.
+ * Two threads retain useful parallelism without the extra memory cost of a
+ * four-thread pool on high-core, but sometimes low-memory, phones.
  */
 export function preferredIntraOpThreads(): number {
   const cores =
     typeof navigator !== "undefined" ? navigator.hardwareConcurrency || 4 : 4;
-  if (cores >= 8) return 4;
-  if (cores >= 4) return 2;
-  return 1;
+  return cores >= 4 ? 2 : 1;
 }
