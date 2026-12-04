@@ -1,14 +1,14 @@
 const IS_DEV = Boolean(process.env.APP_VARIANT);
-const DISTRIBUTION_CHANNEL = process.env.APP_DISTRIBUTION === "playstore"
-  ? "playstore"
-  : "github";
+const DISTRIBUTION_CHANNEL =
+  process.env.APP_DISTRIBUTION === "playstore" ? "playstore" : "github";
 
 module.exports = ({ config }) => {
   // The development client is only useful for dev builds. Leaving it in
   // release builds links dev-menu/Hermes tooling native code into every
   // production APK/AAB for no benefit.
   const plugins = (config.plugins ?? []).filter(
-    (plugin) => IS_DEV || !(typeof plugin === "string" && plugin === "expo-dev-client"),
+    (plugin) =>
+      IS_DEV || !(typeof plugin === "string" && plugin === "expo-dev-client"),
   );
 
   // Play only needs 64-bit ARM. Keep x86_64 in dev builds so the repo's
@@ -35,7 +35,7 @@ module.exports = ({ config }) => {
     plugins,
     name: IS_DEV ? "DeepDenoiser (Dev)" : "DeepDenoiser",
     slug: "deepdenoiser",
-    version: "1.5.0",
+    version: "1.5.1",
     android: {
       ...config.android,
       package: IS_DEV
