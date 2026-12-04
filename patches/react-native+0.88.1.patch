@@ -1,0 +1,96 @@
+diff --git a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/view/WindowUtil.kt b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/view/WindowUtil.kt
+--- a/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/view/WindowUtil.kt
++++ b/node_modules/react-native/ReactAndroid/src/main/java/com/facebook/react/views/view/WindowUtil.kt
+@@ -126,16 +126,13 @@
+ @Suppress("DEPRECATION")
+ private fun Window.statusBarHide() {
+   if (!decorView.isAttachedToWindow) return
+-  if (isEdgeToEdgeFeatureFlagOn) {
++  if (isEdgeToEdgeFeatureFlagOn || Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+     WindowInsetsControllerCompat(this, decorView).run {
+       systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+       hide(WindowInsetsCompat.Type.statusBars())
+     }
+   } else {
+     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+-      // Ensure the content extends into the cutout area
+-      attributes.layoutInDisplayCutoutMode =
+-          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+       setDecorFitsSystemWindows(false)
+     }
+     addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+@@ -146,15 +143,13 @@
+ @Suppress("DEPRECATION")
+ private fun Window.statusBarShow() {
+   if (!decorView.isAttachedToWindow) return
+-  if (isEdgeToEdgeFeatureFlagOn) {
++  if (isEdgeToEdgeFeatureFlagOn || Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+     WindowInsetsControllerCompat(this, decorView).run {
+       systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+       show(WindowInsetsCompat.Type.statusBars())
+     }
+   } else {
+     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+-      attributes.layoutInDisplayCutoutMode =
+-          WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_DEFAULT
+       setDecorFitsSystemWindows(true)
+     }
+     addFlags(WindowManager.LayoutParams.FLAG_FORCE_NOT_FULLSCREEN)
+@@ -164,15 +159,21 @@
+ 
+ @Suppress("DEPRECATION")
+ internal fun Window.enableEdgeToEdge() {
+-  WindowCompat.setDecorFitsSystemWindows(this, false)
++  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
++    WindowCompat.setDecorFitsSystemWindows(this, false)
++  }
+ 
+   val insetsController = WindowInsetsControllerCompat(this, decorView)
+   val isDarkMode = UiModeUtils.isDarkMode(context)
+ 
+-  statusBarColor = Color.TRANSPARENT
++  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
++    statusBarColor = Color.TRANSPARENT
++  }
+ 
+   if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+-    navigationBarColor = Color.TRANSPARENT
++    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
++      navigationBarColor = Color.TRANSPARENT
++    }
+ 
+     val attributes = intArrayOf(android.R.attr.enforceNavigationBarContrast)
+     val typedArray = context.theme.obtainStyledAttributes(attributes)
+@@ -184,8 +185,10 @@
+           typedArray.recycle()
+         }
+ 
+-    isStatusBarContrastEnforced = false
+-    isNavigationBarContrastEnforced = enforceNavigationBarContrast
++    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
++      isStatusBarContrastEnforced = false
++      isNavigationBarContrastEnforced = enforceNavigationBarContrast
++    }
+ 
+     if (enforceNavigationBarContrast) {
+       insetsController.isAppearanceLightNavigationBars = !isDarkMode
+@@ -199,16 +202,10 @@
+     insetsController.isAppearanceLightNavigationBars = isAppearanceLightNavigationBars
+   }
+ 
+-  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+-    attributes.layoutInDisplayCutoutMode =
+-        when {
+-          Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+-              WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+-          else -> WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+-        }
+-  }
+ }
+ 
+ internal fun Window.disableEdgeToEdge() {
+-  WindowCompat.setDecorFitsSystemWindows(this, true)
++  if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
++    WindowCompat.setDecorFitsSystemWindows(this, true)
++  }
+ }

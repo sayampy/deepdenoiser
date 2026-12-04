@@ -30,7 +30,7 @@ if (useManagedAndroidSdkVersions) {
 dependencies {
   // Material color utilities (Hct / CorePalette / TonalPalette) for deriving
   // actual Material You tonal spots from the system wallpaper seed colors.
-  implementation 'com.google.android.material:material:1.12.0'
+  implementation 'com.google.android.material:material:1.14.0'
 }
 
 android {

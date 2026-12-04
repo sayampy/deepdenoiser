@@ -78,12 +78,10 @@ class DynamicColorModule : Module() {
                         return@launch
                     }
                     val parsed = AndroidColor.parseColor(color)
-                    window.statusBarColor = parsed
-                    window.navigationBarColor = parsed
-                    // Edge-to-edge draws system-bar areas from the view behind
-                    // them. A React Native Modal is a separate dialog window, so
-                    // tint the focused root (the dialog when it is open) as well
-                    // as the Activity decor and use that window's insets controller.
+                    // Edge-to-edge system bars are transparent on Android 15+.
+                    // Draw their background through the Activity decor and the
+                    // focused root (a React Native Modal owns a separate window)
+                    // instead of calling the deprecated Window bar-color setters.
                     window.decorView.setBackgroundColor(parsed)
                     val focusedRoot = activity.currentFocus?.rootView
                     focusedRoot?.setBackgroundColor(parsed)
