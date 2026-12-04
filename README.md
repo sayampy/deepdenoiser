@@ -32,17 +32,16 @@
   <a href="https://github.com/sponsors/sayampy"><img src="https://img.shields.io/badge/Github%20Sponsors-ff69b4?style=for-the-badge&logo=github" alt="GitHub Sponsors" /></a>
 </p>
 
-**DeepDenoiser** removes background noise from audio and video files on your Android device. It runs entirely on-device with a bundled **DeepFilterNet3** speech model and an optional tiny **GTCRN** model for fast, general-purpose noise removal (including live recording) — your files never leave your phone.
+**DeepDenoiser** removes background noise from audio and video files on your Android device. It runs entirely on-device with a bundled **DeepFilterNet3** speech model, High-quality **DPDFNet** models and an optional tiny **GTCRN** model for fast, general-purpose noise removal (including live recording) — your files never leave your phone.
 
 ---
 
 <p align="center" float="left">
-  <img src="/fastlane/metadata/android/en-US/images/phoneScreenshots/1.jpg" width="33%" />
-  <img src="/fastlane/metadata/android/en-US/images/phoneScreenshots/2.jpg" width="33%" />
-  <img src="/fastlane/metadata/android/en-US/images/phoneScreenshots/3.jpg" width="33%" />
+  <img src="/fastlane/metadata/android/en-US/images/phoneScreenshots/01.png" width="33%" />
+  <img src="/fastlane/metadata/android/en-US/images/phoneScreenshots/02.png" width="33%" />
+  <img src="/fastlane/metadata/android/en-US/images/phoneScreenshots/03.png" width="33%" />
+  <img src="/fastlane/metadata/android/en-US/images/phoneScreenshots/04.png" width="33%" />
 </p>
-
-https://github.com/user-attachments/assets/29f147db-ff8b-486a-877d-1d765922ed5c
 
 ---
 
@@ -101,8 +100,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how to get started.
 GPL-3.0 — see [LICENSE](LICENSE).
 
 ## ❤️ Kind Donations ❤️
+
 - [Fallon Lawler](https://ko-fi.com/fallonlawler)
 - Yuvananda Praveen
 - [onemynul](https://github.com/onemynul)
 
-Thanks a whole lot for your supports😇 
+Thanks a whole lot for your supports😇
